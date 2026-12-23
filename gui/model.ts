@@ -1,0 +1,229 @@
+// Observer data types (mirror of the server types) and pure derivations:
+// filtering, grouping, session-wide diff totals, status/origin labels.
+//
+// WARNING: shapes are duplicated with src/types.ts and src/rpc.ts - change
+// them consistently.
+
+export type ChangeStatus = "created" | "modified" | "deleted" | "renamed"
+export type ChangeOrigin = "tool" | "terminal" | "external" | "unknown"
+
+export interface TokensInfo {
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+}
+
+export interface ChangeEntry {
+  id: string
+  seq: number
+  path: string
+  at: number
+  status: ChangeStatus
+  origin: ChangeOrigin
+  originDetail?: { tool: string; callId: string; sessionId: string }
+  before?: string
+  after?: string
+  added: number
+  removed: number
+  truncated?: boolean
+  binary?: boolean
+  note?: string
+}
+
+export interface ToolEntry {
+  id: string
+  tool: string
+  status: "running" | "success" | "error"
+  sessionId: string
+  assistantMessageID?: string
+  rootSessionID?: string
+  startedAt: number
+  finishedAt?: number
+  durationMs?: number
+  input?: Record<string, unknown>
+  command?: string
+  cwd?: string
+  exitCode?: number
+  error?: { type: string; message: string; status?: number; retryAfterMs?: number }
+  files: string[]
+  outputSlice?: string
+  outputTruncated?: boolean
+}
+
+export interface StepEntry {
+  assistantMessageID: string
+  sessionId: string
+  agent?: string
+  model?: { providerID: string; id: string; variant?: string }
+  startedAt: number
+  firstTokenAt?: number
+  endedAt?: number
+  finish?: string
+  tokens?: TokensInfo
+  costUSD?: number
+  files?: string[]
+  error?: { type: string; message: string }
+}
+
+export interface RetryEntry {
+  assistantMessageID?: string
+  attempt: number
+  at: number
+  error: { type: string; message: string; status?: number; retryAfterMs?: number }
+}
+
+export interface CompactionEntry {
+  startedAt: number
+  endedAt?: number
+  reason?: string
+  tokens?: TokensInfo
+  costUSD?: number
+  failed?: boolean
+}
+
+export interface UsageEntry {
+  costUSD: number
+  tokens: TokensInfo
+  at: number
+}
+
+export interface MetricsData {
+  tools: {
+    total: number
+    success: number
+    error: number
+    running: number
+    totalMs: number
+    avgMs: number | null
+    maxMs: number | null
+    byTool: Record<string, { count: number; totalMs: number; avgMs: number | null; maxMs: number | null; errors: number }>
+    slowest: { tool: string; ms: number; id: string }[]
+  }
+  steps: {
+    count: number
+    ttftMs: { avg: number | null; p50: number | null; p95: number | null }
+    durationMs: { avg: number | null }
+    tokens: TokensInfo
+    tps: { current: number | null; avg: number | null }
+  }
+  time: {
+    generationMs: number
+    waitMs: number
+    toolMs: number
+    retryMs: number
+    idleMs: number
+    busyMs: number
+    totalMs: number
+  }
+}
+
+/** Per-file session total (cumulative diff). */
+export interface SessionTotalFile {
+  path: string
+  before?: string
+  after?: string
+  status: ChangeStatus
+  changeCount: number
+  added: number
+  removed: number
+}
+
+/** A child (subagent) session's activity for the parent's Timeline. */
+export interface SubagentActivity {
+  sessionId: string
+  title: string
+  tools: ToolEntry[]
+  steps: StepEntry[]
+}
+
+/** Filter records by path substring (case-insensitive). */
+export function filterChanges(changes: readonly ChangeEntry[], filter: string): ChangeEntry[] {
+  const f = filter.trim().toLowerCase()
+  if (!f) return [...changes]
+  return changes.filter((c) => c.path.toLowerCase().includes(f))
+}
+
+/**
+ * Cumulative session diff: for each path - the first known before
+ * and the last after. Record order - by seq (ascending).
+ */
+export function buildSessionTotals(changes: readonly ChangeEntry[]): SessionTotalFile[] {
+  const ordered = [...changes].sort((a, b) => a.seq - b.seq)
+  const byPath = new Map<string, SessionTotalFile>()
+  for (const ch of ordered) {
+    let entry = byPath.get(ch.path)
+    if (!entry) {
+      entry = {
+        path: ch.path,
+        before: ch.before,
+        after: ch.after,
+        status: ch.status,
+        changeCount: 0,
+        added: 0,
+        removed: 0,
+      }
+      byPath.set(ch.path, entry)
+    }
+    entry.changeCount += 1
+    entry.added += ch.added
+    entry.removed += ch.removed
+    if (ch.before !== undefined && entry.before === undefined) entry.before = ch.before
+    // after is always taken from the last record (the latest file state).
+    entry.after = ch.after
+    entry.status = ch.status === "renamed" ? entry.status : ch.status
+  }
+  return [...byPath.values()]
+}
+
+/** Letter and tone of the change status badge. */
+export function statusMeta(status: ChangeStatus): { letter: string; tone: SemanticToken } {
+  switch (status) {
+    case "created":
+      return { letter: "A", tone: "status-success" }
+    case "deleted":
+      return { letter: "D", tone: "status-danger" }
+    case "renamed":
+      return { letter: "R", tone: "status-warning" }
+    default:
+      return { letter: "M", tone: "status-info" }
+  }
+}
+
+/** Change origin label. */
+export function originMeta(origin: ChangeOrigin): { label: string; short: string; tone: SemanticToken } {
+  switch (origin) {
+    case "tool":
+      return { label: "инструмент агента", short: "агент", tone: "text-weak" }
+    case "terminal":
+      return { label: "терминальная команда агента", short: "терминал", tone: "text-weak" }
+    case "external":
+      return { label: "внешнее изменение (не приписывается агенту)", short: "внешн.", tone: "status-warning" }
+    default:
+      return { label: "происхождение неизвестно", short: "???", tone: "status-danger" }
+  }
+}
+
+/** Tool status tone. */
+export function toolStatusMeta(status: ToolEntry["status"]): { label: string; tone: SemanticToken } {
+  switch (status) {
+    case "success":
+      return { label: "успех", tone: "status-success" }
+    case "error":
+      return { label: "ошибка", tone: "status-danger" }
+    default:
+      return { label: "выполняется", tone: "status-info" }
+  }
+}
+
+/** Human-readable tool name from known names or input hints. */
+export function toolDisplayName(t: ToolEntry): string {
+  if (t.tool) return t.tool
+  if (t.command) return "shell"
+  const input = t.input ?? {}
+  if (input.filePath !== undefined || input.path !== undefined) return "файл"
+  if (input.pattern !== undefined) return "поиск"
+  if (input.command !== undefined) return "shell"
+  return "инструмент"
+}

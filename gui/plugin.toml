@@ -1,0 +1,12 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "live-review"
+name = "Live Review"
+version = "0.1.0"
+contract = "1.22"
+description = "Пассивное наблюдение за работой агента: Live Diff, Timeline, Performance"
+entry = "init.ts"
+capabilities = ["server-rpc"]
+
+[[stores]]
+name = "panel-geometry"
+scope = "global"
