@@ -1,0 +1,45 @@
+{
+  "name": "opencode-live-review",
+  "version": "0.1.0",
+  "description": "Passive observation of AI-agent activity inside OpenCode V2 Desktop: Live Diff, Timeline, Performance",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/w00ldzhin/opencode-live-review.git"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "plugin",
+    "desktop",
+    "rune",
+    "ai-agent",
+    "diff",
+    "timeline",
+    "observability"
+  ],
+  "exports": {
+    ".": "./src/server/index.ts",
+    "./rpc": "./src/rpc.ts"
+  },
+  "files": [
+    "src",
+    "gui",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "opencode": ">=2.6.0"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.6.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "5.9"
+  }
+}

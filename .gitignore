@@ -1,0 +1,26 @@
+# Зависимости
+node_modules/
+
+# Артефакты сборки
+dist/
+*.tsbuildinfo
+
+# Локальная песочница и временные данные
+sandbox/
+*.log
+
+# Локальные документы процесса (по правилам вкладу: SPEC.md и PROGRESS.md
+# не публикуются; ARCHITECTURE.md - публикуется)
+SPEC.md
+PROGRESS.md
+
+# Секреты и локальные конфигурации (никогда не коммитить)
+.env
+.env.*
+*.pem
+*.key
+opencode.json.local
+
+# ОС / редакторы
+Thumbs.db
+Desktop.ini
