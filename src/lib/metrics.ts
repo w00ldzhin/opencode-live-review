@@ -1,0 +1,271 @@
+// Metric aggregation: tools, model steps, interval arithmetic.
+// Pure functions. Input structures are minimal (structural typing)
+// so the module does not depend on the collector.
+
+export interface ToolMetricInput {
+  id: string;
+  tool: string;
+  status: "running" | "success" | "error";
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+}
+
+export interface StepMetricInput {
+  assistantMessageID: string;
+  startedAt: number;
+  firstTokenAt?: number;
+  endedAt?: number;
+  tokens?: {
+    input: number;
+    output: number;
+    reasoning: number;
+    cacheRead: number;
+    cacheWrite: number;
+  };
+}
+
+export interface RetryMetricInput {
+  at: number;
+  delayMs?: number;
+}
+
+export interface ToolAgg {
+  total: number;
+  success: number;
+  error: number;
+  running: number;
+  totalMs: number;
+  avgMs: number | null;
+  maxMs: number | null;
+  byTool: Record<
+    string,
+    { count: number; totalMs: number; avgMs: number | null; maxMs: number | null; errors: number }
+  >;
+  slowest: { tool: string; ms: number; id: string }[];
+}
+
+export interface StepAgg {
+  count: number;
+  ttftMs: { avg: number | null; p50: number | null; p95: number | null };
+  durationMs: { avg: number | null };
+  tokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number };
+  /** Generation speed: output tokens / (endedAt - firstTokenAt). */
+  tps: { current: number | null; avg: number | null };
+}
+
+export interface Interval {
+  start: number;
+  end: number;
+}
+
+/** Union duration of overlapping intervals (each moment counted once). */
+export function unionMs(intervals: readonly Interval[]): number {
+  const valid = intervals.filter((iv) => iv.end > iv.start);
+  if (valid.length === 0) return 0;
+  const sorted = [...valid].sort((a, b) => a.start - b.start);
+  let total = 0;
+  let curStart = sorted[0]!.start;
+  let curEnd = sorted[0]!.end;
+  for (let i = 1; i < sorted.length; i++) {
+    const iv = sorted[i]!;
+    if (iv.start <= curEnd) {
+      curEnd = Math.max(curEnd, iv.end);
+    } else {
+      total += curEnd - curStart;
+      curStart = iv.start;
+      curEnd = iv.end;
+    }
+  }
+  total += curEnd - curStart;
+  return total;
+}
+
+/**Percentile nearest-rank; null for empty input. */
+export function percentile(xs: readonly number[], p: number): number | null {
+  if (xs.length === 0) return null;
+  const sorted = [...xs].sort((a, b) => a - b);
+  const rank = Math.min(sorted.length, Math.max(1, Math.ceil((p / 100) * sorted.length)));
+  return sorted[rank - 1]!;
+}
+
+function mean(xs: readonly number[]): number | null {
+  if (xs.length === 0) return null;
+  let s = 0;
+  for (const x of xs) s += x;
+  return s / xs.length;
+}
+
+export function aggregateTools(tools: readonly ToolMetricInput[]): ToolAgg {
+  const agg: ToolAgg = {
+    total: tools.length,
+    success: 0,
+    error: 0,
+    running: 0,
+    totalMs: 0,
+    avgMs: null,
+    maxMs: null,
+    byTool: {},
+    slowest: [],
+  };
+  const durations: number[] = [];
+  for (const t of tools) {
+    if (t.status === "success") agg.success++;
+    else if (t.status === "error") agg.error++;
+    else agg.running++;
+
+    let entry = agg.byTool[t.tool];
+    if (!entry) {
+      entry = { count: 0, totalMs: 0, avgMs: null, maxMs: null, errors: 0 };
+      agg.byTool[t.tool] = entry;
+    }
+    entry.count++;
+    if (t.status === "error") entry.errors++;
+
+    const ms = typeof t.durationMs === "number" && t.durationMs >= 0 ? t.durationMs : null;
+    if (ms !== null) {
+      agg.totalMs += ms;
+      durations.push(ms);
+      if (agg.maxMs === null || ms > agg.maxMs) agg.maxMs = ms;
+      entry.totalMs += ms;
+      if (entry.maxMs === null || ms > entry.maxMs) entry.maxMs = ms;
+      agg.slowest.push({ tool: t.tool, ms, id: t.id });
+    }
+  }
+  agg.avgMs = durations.length > 0 ? Math.round(agg.totalMs / durations.length) : null;
+  agg.slowest.sort((a, b) => b.ms - a.ms);
+  agg.slowest = agg.slowest.slice(0, 5);
+  for (const key of Object.keys(agg.byTool)) {
+    const entry = agg.byTool[key]!;
+    entry.avgMs = entry.count > 0 && entry.totalMs > 0 ? Math.round(entry.totalMs / Math.max(1, finishedCount(tools, key))) : null;
+  }
+  return agg;
+}
+
+function finishedCount(tools: readonly ToolMetricInput[], tool: string): number {
+  let n = 0;
+  for (const t of tools) {
+    if (t.tool === tool && typeof t.durationMs === "number") n++;
+  }
+  return n;
+}
+
+export function aggregateSteps(steps: readonly StepMetricInput[]): StepAgg {
+  const agg: StepAgg = {
+    count: steps.length,
+    ttftMs: { avg: null, p50: null, p95: null },
+    durationMs: { avg: null },
+    tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    tps: { current: null, avg: null },
+  };
+  const ttfts: number[] = [];
+  const durs: number[] = [];
+  const tpsList: number[] = [];
+  let currentTps: number | null = null;
+  for (const s of steps) {
+    if (s.tokens) {
+      agg.tokens.input += s.tokens.input ?? 0;
+      agg.tokens.output += s.tokens.output ?? 0;
+      agg.tokens.reasoning += s.tokens.reasoning ?? 0;
+      agg.tokens.cacheRead += s.tokens.cacheRead ?? 0;
+      agg.tokens.cacheWrite += s.tokens.cacheWrite ?? 0;
+    }
+    if (typeof s.firstTokenAt === "number" && typeof s.startedAt === "number") {
+      const ttft = s.firstTokenAt - s.startedAt;
+      if (ttft >= 0) ttfts.push(ttft);
+    }
+    if (typeof s.endedAt === "number" && typeof s.startedAt === "number") {
+      const dur = s.endedAt - s.startedAt;
+      if (dur >= 0) durs.push(dur);
+    }
+    if (
+      typeof s.firstTokenAt === "number" &&
+      typeof s.endedAt === "number" &&
+      s.endedAt > s.firstTokenAt &&
+      s.tokens
+    ) {
+      // Generation speed: all generated tokens (visible output + reasoning)
+      // over the time from the first token to the end of the step.
+      const generated = (s.tokens.output ?? 0) + (s.tokens.reasoning ?? 0);
+      if (generated > 0) {
+        const seconds = (s.endedAt - s.firstTokenAt) / 1000;
+        const tps = generated / seconds;
+        if (Number.isFinite(tps) && tps > 0) {
+          tpsList.push(tps);
+          currentTps = tps;
+        }
+      }
+    }
+  }
+  if (ttfts.length > 0) {
+    const avg = mean(ttfts);
+    agg.ttftMs = {
+      avg: avg === null ? null : Math.round(avg),
+      p50: percentile(ttfts, 50),
+      p95: percentile(ttfts, 95),
+    };
+  }
+  const durAvg = mean(durs);
+  agg.durationMs.avg = durAvg === null ? null : Math.round(durAvg);
+  const tpsAvg = mean(tpsList);
+  agg.tps = {
+    current: currentTps === null ? null : Math.round(currentTps),
+    avg: tpsAvg === null ? null : Math.round(tpsAvg),
+  };
+  return agg;
+}
+
+export interface TimeDistributionInput {
+  steps: { startedAt: number; firstTokenAt?: number; endedAt?: number }[];
+  tools: { startedAt: number; finishedAt?: number; status?: string }[];
+  retries: RetryMetricInput[];
+  sessionStart: number;
+  sessionEnd: number;
+}
+
+export interface TimeDistribution {
+  generationMs: number;
+  waitMs: number;
+  toolMs: number;
+  retryMs: number;
+  idleMs: number;
+  busyMs: number;
+  totalMs: number;
+}
+
+/**
+ * Session time distribution. Categories may overlap (parallel
+ * operations); idleMs is computed via the union of all busy intervals.
+ * Steps without firstTokenAt count as wait time (generation start unknown).
+ */
+export function timeDistribution(input: TimeDistributionInput): TimeDistribution {
+  const totalMs = Math.max(0, input.sessionEnd - input.sessionStart);
+  const genIntervals: Interval[] = [];
+  const waitIntervals: Interval[] = [];
+  for (const s of input.steps) {
+    const end = s.endedAt ?? input.sessionEnd;
+    if (typeof s.firstTokenAt === "number" && s.firstTokenAt > s.startedAt) {
+      waitIntervals.push({ start: s.startedAt, end: s.firstTokenAt });
+      if (end > s.firstTokenAt) genIntervals.push({ start: s.firstTokenAt, end });
+    } else {
+      if (end > s.startedAt) waitIntervals.push({ start: s.startedAt, end });
+    }
+  }
+  const toolIntervals: Interval[] = [];
+  for (const t of input.tools) {
+    const end = t.finishedAt ?? input.sessionEnd;
+    if (end > t.startedAt) toolIntervals.push({ start: t.startedAt, end });
+  }
+  const retryIntervals: Interval[] = [];
+  for (const r of input.retries) {
+    const end = r.at + (r.delayMs ?? 0);
+    if (end > r.at) retryIntervals.push({ start: r.at, end });
+  }
+  const generationMs = unionMs(genIntervals);
+  const waitMs = unionMs(waitIntervals);
+  const toolMs = unionMs(toolIntervals);
+  const retryMs = unionMs(retryIntervals);
+  const busyMs = unionMs([...genIntervals, ...waitIntervals, ...toolIntervals, ...retryIntervals]);
+  const idleMs = Math.max(0, totalMs - busyMs);
+  return { generationMs, waitMs, toolMs, retryMs, idleMs, busyMs, totalMs };
+}
