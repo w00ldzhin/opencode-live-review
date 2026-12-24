@@ -191,17 +191,37 @@ export function statusMeta(status: ChangeStatus): { letter: string; tone: Semant
   }
 }
 
-/** Change origin label. */
-export function originMeta(origin: ChangeOrigin): { label: string; short: string; tone: SemanticToken } {
+/**
+ * Change origin label. Confirmed (tool) is visually distinct from the
+ * heuristic terminal attribution: tool declares its file (confirmed),
+ * terminal is correlated by the execution time window (heuristic).
+ */
+export function originMeta(origin: ChangeOrigin): { label: string; short: string; tone: SemanticToken; heuristic: boolean } {
   switch (origin) {
     case "tool":
-      return { label: "инструмент агента", short: "агент", tone: "text-weak" }
+      return {
+        label: "инструмент агента (подтверждено: инструмент заявил файл)",
+        short: "агент",
+        tone: "status-success",
+        heuristic: false,
+      }
     case "terminal":
-      return { label: "терминальная команда агента", short: "терминал", tone: "text-weak" }
+      return {
+        label:
+          "терминальная команда агента (ЭВРИСТИКА: изменение попутно в окне выполнения команды, самой командой не подтверждено)",
+        short: "терм (эвр.)",
+        tone: "status-warning",
+        heuristic: true,
+      }
     case "external":
-      return { label: "внешнее изменение (не приписывается агенту)", short: "внешн.", tone: "status-warning" }
+      return {
+        label: "внешнее изменение (не приписывается агенту)",
+        short: "внешн.",
+        tone: "text-weak",
+        heuristic: false,
+      }
     default:
-      return { label: "происхождение неизвестно", short: "???", tone: "status-danger" }
+      return { label: "происхождение неизвестно", short: "???", tone: "status-danger", heuristic: false }
   }
 }
 

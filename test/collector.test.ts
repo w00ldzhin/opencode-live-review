@@ -477,6 +477,8 @@ test("filesystem.changed inside a shell tool window: origin=terminal", async () 
   assert.equal(ch.origin, "terminal");
   assert.equal(ch.originDetail?.callId, "c1");
   assert.equal(ch.originDetail?.sessionId, "s1");
+  // Terminal attribution is heuristic - the record must say so explicitly.
+  assert.ok(ch.note?.includes("эвристи"), "terminal record lacks heuristic note");
 });
 
 test("noteExternalFileChange (FS observer) inside a shell window: origin=terminal", async () => {

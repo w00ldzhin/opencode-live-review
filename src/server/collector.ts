@@ -974,6 +974,13 @@ class CollectorImpl implements Collector {
       this.supersedeFsRecord(s, absPath, at, opts.toolRecord);
     }
 
+    // Terminal origin is a heuristic (time-window correlation), not a
+    // confirmation by the command itself - mark it explicitly.
+    if (opts.origin === "terminal") {
+      const heuristicNote = "эвристическая атрибуция: изменение в окне выполнения терминальной команды";
+      note = note ? `${note}; ${heuristicNote}` : heuristicNote;
+    }
+
     this.pushChange(s, {
       path: rel,
       at,
