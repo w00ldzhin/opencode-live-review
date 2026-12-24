@@ -315,12 +315,16 @@ export function modelSwitchPoints(steps: readonly StepEntry[]): number[] {
   return switches
 }
 
-/** Статистика по последним N шагам (TTFT, токены, скорость). */
+/** Статистика по последним N шагам (TTFT, токены, скорость, кэш). */
 export interface LastNStats {
   n: number
   count: number
   ttftAvgMs: number | null
   tokens: TokensInfo
+  /** Некэшированные входные токены (расчёт через дельты кumulative cacheRead). */
+  uncachedInputTokens: number
+  /** Доля попаданий в кэш от входных токенов (0..1, null если нет данных). */
+  cacheHitRatio: number | null
   tpsAvg: number | null
 }
 
@@ -333,9 +337,13 @@ function meanNullable(xs: number[]): number | null {
 
 export function lastNStats(steps: readonly StepEntry[], n: number): LastNStats {
   const tail = steps.slice(-n)
+  const deltas = computeStepCacheDeltasGui(steps)
   const ttfts: number[] = []
   const tpsList: number[] = []
   const tokens: TokensInfo = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
+  let uncachedInputTokens = 0
+  let totalInput = 0
+  let totalDeltaCacheRead = 0
   for (const s of tail) {
     if (s.tokens) {
       tokens.input += s.tokens.input
@@ -343,6 +351,12 @@ export function lastNStats(steps: readonly StepEntry[], n: number): LastNStats {
       tokens.reasoning += s.tokens.reasoning
       tokens.cacheRead += s.tokens.cacheRead
       tokens.cacheWrite += s.tokens.cacheWrite
+      totalInput += s.tokens.input
+    }
+    const d = deltas.get(s.assistantMessageID)
+    if (d) {
+      uncachedInputTokens += d.uncachedInput
+      totalDeltaCacheRead += d.deltaCacheRead
     }
     if (typeof s.firstTokenAt === "number" && typeof s.startedAt === "number") {
       const ttft = s.firstTokenAt - s.startedAt
@@ -362,6 +376,28 @@ export function lastNStats(steps: readonly StepEntry[], n: number): LastNStats {
     count: tail.length,
     ttftAvgMs: meanNullable(ttfts) === null ? null : Math.round(meanNullable(ttfts)!),
     tokens,
+    uncachedInputTokens,
+    cacheHitRatio: totalInput > 0 ? Math.min(1, Math.max(0, totalDeltaCacheRead / totalInput)) : null,
     tpsAvg: meanNullable(tpsList) === null ? null : Math.round(meanNullable(tpsList)!),
   }
+}
+
+/** Локальная обёртка над computeStepCacheDeltas из src/lib/metrics.ts,
+ * чтобы не создавать циклическую зависимость через типы collector-а. */
+function computeStepCacheDeltasGui(
+  steps: readonly StepEntry[],
+): Map<string, { deltaCacheRead: number; uncachedInput: number; cacheHitRatio: number | null }> {
+  const out = new Map<string, { deltaCacheRead: number; uncachedInput: number; cacheHitRatio: number | null }>()
+  const ordered = [...steps].sort((a, b) => a.startedAt - b.startedAt)
+  let prevCacheRead: number | null = null
+  for (const s of ordered) {
+    const cacheRead = s.tokens?.cacheRead ?? 0
+    const input = s.tokens?.input ?? 0
+    const deltaCacheRead = prevCacheRead !== null ? Math.max(0, cacheRead - prevCacheRead) : 0
+    prevCacheRead = cacheRead
+    const uncachedInput = Math.max(0, input - deltaCacheRead)
+    const cacheHitRatio = input > 0 ? Math.min(1, Math.max(0, deltaCacheRead / input)) : null
+    out.set(s.assistantMessageID, { deltaCacheRead, uncachedInput, cacheHitRatio })
+  }
+  return out
 }

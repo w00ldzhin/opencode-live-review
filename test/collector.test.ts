@@ -683,3 +683,33 @@ test("clear resets seq so new events trigger full snapshot", async () => {
   assert.equal(s2!.steps.size, 1, "новый шаг должен быть записан после очистки");
   assert.equal(s2!.steps.get("m2")?.model?.id, "nemotron", "модель после переключения должна быть nemotron");
 });
+
+test("model switch inside session: previous unfinished step marked interrupted", async () => {
+  const { services, now } = makeServices();
+  const c = createCollector(services);
+  const t0 = now();
+  await c.applyEvent(ev("session.created", { sessionID: "s1", location: { directory: "C:/proj" } }, t0));
+  // Шаг m1 начинается, первый токен приходит, но step.ended не приходит (завис).
+  await c.applyEvent(ev("session.step.started", {
+    sessionID: "s1", assistantMessageID: "m1", agent: "a",
+    model: { providerID: "nvidia", id: "qwen" }, started: t0,
+  }, t0));
+  await c.applyEvent(ev("session.step.first-token", { sessionID: "s1", assistantMessageID: "m1" }, t0 + 100));
+  // Переключаемся на новую модель — начинается шаг m2.
+  await c.applyEvent(ev("session.step.started", {
+    sessionID: "s1", assistantMessageID: "m2", agent: "a",
+    model: { providerID: "nvidia", id: "nemotron" }, started: t0 + 200,
+  }, t0 + 200));
+  const s = c.getSession("s1");
+  const m1 = s?.steps.get("m1");
+  const m2 = s?.steps.get("m2");
+  assert.ok(m1 && m2, "оба шага должны существовать");
+  // m1 должен быть помечен как interrupted (без endedAt раньше).
+  assert.equal(m1!.endedAt, t0 + 200, "m1 должен получить endedAt при смене модели");
+  assert.equal(m1!.error?.type, "interrupted", "m1 должен быть типа interrupted");
+  assert.equal(m1!.finish, "error", "m1 должен иметь finish=error");
+  // m2 должен быть активным (без endedAt, без ошибки).
+  assert.equal(m2!.endedAt, undefined, "m2 не должен иметь endedAt");
+  assert.equal(m2!.model?.id, "nemotron", "модель m2 должна быть nemotron");
+  assert.equal(m2!.error, undefined, "m2 не должен иметь ошибки");
+});

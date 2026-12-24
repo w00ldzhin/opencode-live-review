@@ -617,6 +617,23 @@ class CollectorImpl implements Collector {
     const mid = asString(data.assistantMessageID);
     if (!sid || !mid) return;
     const s = this.getOrCreateSession(data, at);
+    // Если для этой сессии уже есть шаг без endedAt (предыдущий шаг не
+    // завершён — например при смене модели внутри сессии или зависшей
+    // генерации), помечаем его как interrupted, чтобы не терять события.
+    for (const existing of s.steps.values()) {
+      if (
+        existing.assistantMessageID !== mid &&
+        existing.endedAt === undefined &&
+        !existing.error
+      ) {
+        existing.endedAt = at;
+        existing.error = {
+          type: "interrupted",
+          message: "Прерван новым шагом (смена модели или зависшая генерация)",
+        };
+        existing.finish = "error";
+      }
+    }
     const started = asNumber(data.started) ?? at;
     const step: StepRecord = {
       assistantMessageID: mid,

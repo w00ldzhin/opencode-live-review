@@ -11,6 +11,7 @@
 import ui from "@opencode/ui"
 import type { StepEntry, ToolEntry, RetryEntry, CompactionEntry, MetricsData, UsageEntry } from "../model.ts"
 import { toolStatusMeta, toolDisplayName, modelKey, modelDisplayName, distinctModels, filterStepsByModel, modelSwitchPoints, lastNStats, type LastNStats } from "../model.ts"
+import { computeStepCacheDeltas } from "../../src/lib/metrics.ts"
 import { formatTime, formatDuration, formatNumber, formatTokens, formatCost } from "../format.ts"
 
 export type PerformanceView = "requests" | "tools" | "time" | "graphs" | "compare" | "diagnostics"
@@ -98,6 +99,8 @@ function requestsView(ctx: PerformanceTabContext, view: View): UiNode {
   let steps = filterStepsByModel(ctx.steps, ctx.state.filterModel ?? undefined, ctx.state.filterVariant ?? undefined)
   steps = steps.sort((a, b) => b.startedAt - a.startedAt)
   if (ctx.state.lastN) steps = steps.slice(0, ctx.state.lastN)
+  // Дेलты кumulative cacheRead (для некэшированного входа и доли кэша).
+  const deltas = computeStepCacheDeltas(steps)
 
   const selected = steps.find((s) => `step:${s.assistantMessageID}` === ctx.state.selectedRequestKey) ?? steps[0] ?? null
 
@@ -142,14 +145,14 @@ function requestsView(ctx: PerformanceTabContext, view: View): UiNode {
     const stats = lastNStats(steps, n)
     const ttft = stats.ttftAvgMs !== null ? formatDuration(stats.ttftAvgMs) : "N/A"
     const tps = stats.tpsAvg !== null ? `${stats.tpsAvg} ток/с` : "N/A"
-    const cacheHit = stats.tokens.input > 0 ? ((stats.tokens.cacheRead / stats.tokens.input) * 100).toFixed(0) : null
+    const cacheHit = stats.cacheHitRatio != null ? `${(stats.cacheHitRatio * 100).toFixed(0)}%` : "N/A"
     return ui.col({ gap: 2, px: 10, py: 4 }, [
       ui.text(`Последние ${stats.count} запросов`, { size: 9, color: "text-weaker" }),
       ui.row({ gap: 10, px: 0 }, [
         metricCard("TTFT avg", ttft, "Среднее время до первого токена"),
         metricCard("Токены Σ", formatNumber(stats.tokens.input + stats.tokens.output + stats.tokens.reasoning), "Вход+выход+reasoning"),
         metricCard("t/s avg", tps, "Средняя скорость генерации"),
-        metricCard("Кэш хит", cacheHit !== null ? `${cacheHit}%` : "N/A", "Доля входных токенов из кэша"),
+        metricCard("Кэш хит", cacheHit, "Доля входных токенов из кэша (дельты кumulative cacheRead)"),
       ]),
     ])
   })()
@@ -206,8 +209,9 @@ function requestsView(ctx: PerformanceTabContext, view: View): UiNode {
         const s = selected
         const tps = stepTps(s)
         const ttft = s.firstTokenAt ? s.firstTokenAt - s.startedAt : null
-        const uncached = s.tokens ? Math.max(0, s.tokens.input - s.tokens.cacheRead) : 0
-        const cacheHit = s.tokens && s.tokens.input > 0 ? ((s.tokens.cacheRead / s.tokens.input) * 100).toFixed(0) : null
+        const d = deltas.get(s.assistantMessageID)
+        const uncached = d ? d.uncachedInput : (s.tokens ? Math.max(0, s.tokens.input) : 0)
+        const cacheHit = d?.cacheHitRatio != null ? `${(d.cacheHitRatio * 100).toFixed(0)}%` : "N/A"
         const rows: UiNode[] = [
           ui.text(`Запрос ${s.assistantMessageID.slice(0, 16)}…`, { size: 11, weight: "medium", px: 10, py: 4 }),
           ui.text(

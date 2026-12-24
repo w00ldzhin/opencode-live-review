@@ -6,6 +6,7 @@ import {
   unionMs,
   timeDistribution,
   percentile,
+  computeStepCacheDeltas,
 } from "../src/lib/metrics.ts";
 
 const tool = (over: Partial<Record<string, unknown>> = {}) => ({
@@ -177,12 +178,16 @@ test("timeDistribution: empty session", () => {
 });
 
 test("aggregateSteps: uncached input tokens and cache hit ratio", () => {
+  // cacheRead в событиях NIM — кumulative (растёт монотонно).
+  // Шаг 1: input=1000, cacheRead=300 (первый, delta=0, uncached=1000)
+  // Шаг 2: input=500, cacheRead=600 (prev=300, delta=300, uncached=200)
+  // totalDeltaCacheRead=300, totalInput=1500, cacheHitRatio=300/1500=0.2
   const steps = [
     step({ startedAt: 0, firstTokenAt: 100, endedAt: 1000, tokens: { input: 1000, output: 100, reasoning: 0, cacheRead: 300, cacheWrite: 0 } }),
-    step({ assistantMessageID: "m2", startedAt: 2000, firstTokenAt: 2100, endedAt: 3000, tokens: { input: 500, output: 50, reasoning: 0, cacheRead: 0, cacheWrite: 0 } }),
+    step({ assistantMessageID: "m2", startedAt: 2000, firstTokenAt: 2100, endedAt: 3000, tokens: { input: 500, output: 50, reasoning: 0, cacheRead: 600, cacheWrite: 0 } }),
   ];
   const a = aggregateSteps(steps);
-  // uncached = (1000-300) + (500-0) = 700 + 500 = 1200
+  // uncached = 1000 + 200 = 1200
   assert.equal(a.uncachedInputTokens, 1200);
   // cache hit ratio = 300 / 1500 = 0.2
   assert.equal(a.cacheHitRatio, 0.2);
@@ -234,4 +239,44 @@ test("aggregateSteps: reasoning events recorded on step", () => {
   // Реasoning интервалы фиксируются collectoром и передаются в метрики через
   // StepMetricInput.reasoningStartedAt/reasoningEndedAt. Покрыто в
   // test/collector.test.ts ("reasoning.started/ended recorded on step").
+});
+
+test("computeStepCacheDeltas: cumulative cacheRead deltas", () => {
+  const steps = [
+    { assistantMessageID: "m1", startedAt: 0, tokens: { input: 1000, output: 100, reasoning: 0, cacheRead: 300, cacheWrite: 0 } },
+    { assistantMessageID: "m2", startedAt: 1000, tokens: { input: 500, output: 50, reasoning: 0, cacheRead: 600, cacheWrite: 0 } },
+    { assistantMessageID: "m3", startedAt: 2000, tokens: { input: 200, output: 20, reasoning: 0, cacheRead: 600, cacheWrite: 0 } },
+    { assistantMessageID: "m4", startedAt: 3000, tokens: { input: 100, output: 10, reasoning: 0, cacheRead: 100, cacheWrite: 0 } },
+  ];
+  const deltas = computeStepCacheDeltas(steps);
+  // m1: первый шаг, delta=0, uncached=1000-0=1000, hit=null (input=1000, delta=0 → 0/1000=0)
+  const d1 = deltas.get("m1")!;
+  assert.equal(d1.deltaCacheRead, 0);
+  assert.equal(d1.uncachedInput, 1000);
+  assert.equal(d1.cacheHitRatio, 0);
+  // m2: prev=300, delta=600-300=300, uncached=500-300=200, hit=300/500=0.6
+  const d2 = deltas.get("m2")!;
+  assert.equal(d2.deltaCacheRead, 300);
+  assert.equal(d2.uncachedInput, 200);
+  assert.equal(d2.cacheHitRatio, 0.6);
+  // m3: prev=600, delta=600-600=0, uncached=200-0=200, hit=0/200=0
+  const d3 = deltas.get("m3")!;
+  assert.equal(d3.deltaCacheRead, 0);
+  assert.equal(d3.uncachedInput, 200);
+  assert.equal(d3.cacheHitRatio, 0);
+  // m4: prev=600, delta=max(0, 100-600)=0, uncached=100-0=100, hit=0/100=0
+  const d4 = deltas.get("m4")!;
+  assert.equal(d4.deltaCacheRead, 0);
+  assert.equal(d4.uncachedInput, 100);
+  assert.equal(d4.cacheHitRatio, 0);
+});
+
+test("computeStepCacheDeltas: null cacheHitRatio when input is 0", () => {
+  const steps = [
+    { assistantMessageID: "m1", startedAt: 0, tokens: { input: 0, output: 100, reasoning: 0, cacheRead: 300, cacheWrite: 0 } },
+  ];
+  const deltas = computeStepCacheDeltas(steps);
+  const d1 = deltas.get("m1")!;
+  assert.equal(d1.cacheHitRatio, null);
+  assert.equal(d1.uncachedInput, 0);
 });

@@ -179,8 +179,13 @@ export function aggregateSteps(steps: readonly StepMetricInput[]): StepAgg {
   const slowCandidates: { id: string; startedAt: number; ttftMs: number | null; durationMs: number | null }[] = [];
   let currentTps: number | null = null;
   let totalInput = 0;
-  let totalCacheRead = 0;
-  for (const s of steps) {
+  let totalDeltaCacheRead = 0;
+  // cacheRead в событиях NIM — кumulative (растёт монотонно по шагам),
+  // а не значение за отдельный шаг. Вычисляем дельту между соседними
+  // шагами, отсортированными по startedAt.
+  const ordered = [...steps].sort((a, b) => a.startedAt - b.startedAt);
+  let prevCacheRead: number | null = null;
+  for (const s of ordered) {
     if (s.tokens) {
       agg.tokens.input += s.tokens.input ?? 0;
       agg.tokens.output += s.tokens.output ?? 0;
@@ -188,10 +193,13 @@ export function aggregateSteps(steps: readonly StepMetricInput[]): StepAgg {
       agg.tokens.cacheRead += s.tokens.cacheRead ?? 0;
       agg.tokens.cacheWrite += s.tokens.cacheWrite ?? 0;
       totalInput += s.tokens.input ?? 0;
-      totalCacheRead += s.tokens.cacheRead ?? 0;
     }
-    // Uncached input tokens: part of the input not served from cache.
-    const uncached = Math.max(0, (s.tokens?.input ?? 0) - (s.tokens?.cacheRead ?? 0));
+    const cacheRead = s.tokens?.cacheRead ?? 0;
+    const deltaCacheRead = prevCacheRead !== null ? Math.max(0, cacheRead - prevCacheRead) : 0;
+    prevCacheRead = cacheRead;
+    totalDeltaCacheRead += deltaCacheRead;
+    // Uncached input tokens: часть входящих, не пришедшая из кэша за этот шаг.
+    const uncached = Math.max(0, (s.tokens?.input ?? 0) - deltaCacheRead);
     agg.uncachedInputTokens += uncached;
     if (typeof s.firstTokenAt === "number" && typeof s.startedAt === "number") {
       const ttft = s.firstTokenAt - s.startedAt;
@@ -247,8 +255,9 @@ export function aggregateSteps(steps: readonly StepMetricInput[]): StepAgg {
     current: currentTps === null ? null : Math.round(currentTps),
     avg: tpsAvg === null ? null : Math.round(tpsAvg),
   };
-  // Cache hit ratio: share of input tokens served from cache.
-  agg.cacheHitRatio = totalInput > 0 ? Math.round((totalCacheRead / totalInput) * 100) / 100 : null;
+  // Cache hit ratio: доля входных токенов, пришедших из кэша (델ты кumulative cacheRead).
+  // Ограничиваем [0, 1], так как кumulative значение может содержать шум.
+  agg.cacheHitRatio = totalInput > 0 ? Math.min(1, Math.max(0, totalDeltaCacheRead / totalInput)) : null;
   // Reasoning duration distribution.
   if (reasoningDurations.length > 0) {
     const rdAvg = mean(reasoningDurations);
@@ -266,6 +275,40 @@ export function aggregateSteps(steps: readonly StepMetricInput[]): StepAgg {
   });
   agg.slowestSteps = slowCandidates.slice(0, 5);
   return agg;
+}
+
+/** Вычисляет дельты кumulative cacheRead между соседними шагами.
+ *
+ * Значение cacheRead в событиях NIM — кumulative (растёт монотонно по шагам
+ * сессии), а не за отдельный шаг. Функция возвращает для каждого шага:
+ *  - deltaCacheRead: прирост кэша относительно предыдущего шага
+ *  - uncachedInput: max(0, input - deltaCacheRead)
+ *  - cacheHitRatio: deltaCacheRead / input (0..1, null если input = 0)
+ *
+ * Шаги сортируются по startedAt перед вычислением дельт.
+ */
+export interface StepCacheDelta {
+  deltaCacheRead: number
+  uncachedInput: number
+  cacheHitRatio: number | null
+}
+
+export function computeStepCacheDeltas(
+  steps: readonly StepMetricInput[],
+): Map<string, StepCacheDelta> {
+  const out = new Map<string, StepCacheDelta>()
+  const ordered = [...steps].sort((a, b) => a.startedAt - b.startedAt)
+  let prevCacheRead: number | null = null
+  for (const s of ordered) {
+    const cacheRead = s.tokens?.cacheRead ?? 0
+    const input = s.tokens?.input ?? 0
+    const deltaCacheRead = prevCacheRead !== null ? Math.max(0, cacheRead - prevCacheRead) : 0
+    prevCacheRead = cacheRead
+    const uncachedInput = Math.max(0, input - deltaCacheRead)
+    const cacheHitRatio = input > 0 ? Math.min(1, Math.max(0, deltaCacheRead / input)) : null
+    out.set(s.assistantMessageID, { deltaCacheRead, uncachedInput, cacheHitRatio })
+  }
+  return out
 }
 
 export interface TimeDistributionInput {
