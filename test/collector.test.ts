@@ -628,3 +628,58 @@ test("listSessions includes sessions restored from storage", async () => {
   const child = list.find((x) => x.sessionId === "s2");
   assert.equal(child?.parentID, "s1");
 });
+
+test("reasoning.started/ended recorded on step", async () => {
+  const { services, now, advance } = makeServices();
+  const c = createCollector(services);
+  const t0 = now();
+  await c.applyEvent(ev("session.created", { sessionID: "s1", location: { directory: "C:/proj" } }, t0));
+  await c.applyEvent(ev("session.step.started", {
+    sessionID: "s1", assistantMessageID: "m1", agent: "a",
+    model: { providerID: "nvidia", id: "qwen" }, started: t0,
+  }, t0));
+  await c.applyEvent(ev("session.reasoning.started", { sessionID: "s1", assistantMessageID: "m1" }, t0));
+  advance(300);
+  await c.applyEvent(ev("session.reasoning.ended", { sessionID: "s1", assistantMessageID: "m1" }, t0 + 300));
+  advance(200);
+  await c.applyEvent(ev("session.step.first-token", { sessionID: "s1", assistantMessageID: "m1" }, t0 + 500));
+  advance(500);
+  await c.applyEvent(ev("session.step.ended", {
+    sessionID: "s1", assistantMessageID: "m1", finish: "stop",
+    tokens: { input: 100, output: 50, reasoning: 30, cache: { read: 0, write: 0 } },
+    cost: 0.001,
+  }, t0 + 1000));
+  const s = c.getSession("s1");
+  const step = s?.steps.get("m1");
+  assert.ok(step);
+  assert.equal(step.reasoningStartedAt, t0);
+  assert.equal(step.reasoningEndedAt, t0 + 300);
+  assert.equal(step.firstTokenAt, t0 + 500);
+  assert.equal(step.endedAt, t0 + 1000);
+});
+
+test("clear resets seq so new events trigger full snapshot", async () => {
+  const { services, now, advance } = makeServices();
+  const c = createCollector(services);
+  const t0 = now();
+  await c.applyEvent(ev("session.created", { sessionID: "s1", location: { directory: "C:/proj" } }, t0));
+  const s1 = c.getSession("s1");
+  assert.ok(s1);
+  // Имитируем накопленный seq (как после реальных изменений файлов).
+  (s1 as any).seq = 42;
+  c.clear("s1");
+  const s = c.getSession("s1");
+  assert.ok(s, "сессия не должна удаляться при очистке");
+  assert.equal(s!.seq, 0, "seq должен сброситься после очистки");
+  assert.equal(s!.steps.size, 0, "шаги должны быть очищены");
+  assert.equal(s!.tools.size, 0, "инструменты должны быть очищены");
+  // Новые события после очистки должны применяться к той же сессии.
+  advance(100);
+  await c.applyEvent(ev("session.step.started", {
+    sessionID: "s1", assistantMessageID: "m2", agent: "a",
+    model: { providerID: "nvidia", id: "nemotron" }, started: t0 + 100,
+  }, t0 + 100));
+  const s2 = c.getSession("s1");
+  assert.equal(s2!.steps.size, 1, "новый шаг должен быть записан после очистки");
+  assert.equal(s2!.steps.get("m2")?.model?.id, "nemotron", "модель после переключения должна быть nemotron");
+});

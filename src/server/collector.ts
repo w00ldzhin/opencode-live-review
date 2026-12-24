@@ -357,6 +357,10 @@ class CollectorImpl implements Collector {
       s.changes = [];
       s.usage = undefined;
       s.execution = undefined;
+      // Сброс seq: после очистки новые события должны приводить к полному
+      // снимку (loadSnapshot), а не к приростным изменениям (loadChanges),
+      // иначе новые шаги/инструменты не появятся в GUI.
+      s.seq = 0;
       return;
     }
     this.sessions.clear();

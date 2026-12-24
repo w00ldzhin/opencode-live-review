@@ -445,11 +445,13 @@ export default plugin.defineWindow((ctx) => {
     const data = event.data as { sessionId?: string; kind?: string; seq?: number } | undefined
     const sid = typeof data?.sessionId === "string" ? data.sessionId : null
     if (!sid || sid !== app.sessionId) return
-    if (typeof data?.seq === "number" && data.seq > app.seq) {
+    // Только файловые изменения идут приростно (loadChanges). Все остальные
+    // события (шаги, инструменты, модель, использование, компакции) требуют
+    // полного снимка, иначе после смены модели или очистки новые данные не
+    // появляются в GUI.
+    if (data?.kind === "filesystem.changed" && typeof data.seq === "number" && data.seq > app.seq) {
       loadChanges(sid, app.seq)
     } else {
-      // Non-incremental events (session, usage, etc.) - full snapshot
-      // with throttling via attempt.
       loadSnapshot(sid)
     }
     // Keep subagent data fresh while the Timeline tab is shown.
@@ -512,6 +514,10 @@ export default plugin.defineWindow((ctx) => {
         app.metrics = null
         app.seq = 0
       }
+      // После очистки серверная история пуста, но сессия жива. Немедленно
+      // запрашиваем свежий снимок, чтобы новые шаги/инструменты/использование
+      // появились в GUI без ожидания следующего события.
+      void loadSnapshot(app.sessionId)
       changed.Fire()
     } catch (cause) {
       app.error = `Ошибка очистки истории: ${String(cause)}`
