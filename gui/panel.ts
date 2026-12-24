@@ -5,28 +5,19 @@
 // (empirically confirmed in OpenCode 2.6.6): position = gesture base + dx/dy.
 
 import ui from "@opencode/ui"
+import {
+  DEFAULT_GEOMETRY,
+  MIN_W,
+  MIN_H,
+  HEADER_H,
+  computeDrag,
+  computeResize,
+  computeDock,
+  type PanelGeometry,
+} from "./panel-geometry.ts"
 
-export interface PanelGeometry {
-  x: number
-  y: number
-  w: number
-  h: number
-  collapsed: boolean
-  visible: boolean
-}
-
-export const DEFAULT_GEOMETRY: PanelGeometry = {
-  x: 24,
-  y: 64,
-  w: 400,
-  h: 520,
-  collapsed: false,
-  visible: true,
-}
-
-export const MIN_W = 320
-export const MIN_H = 200
-export const HEADER_H = 36
+export { DEFAULT_GEOMETRY, MIN_W, MIN_H, HEADER_H }
+export type { PanelGeometry }
 
 export interface PanelController {
   get(): PanelGeometry
@@ -44,11 +35,6 @@ export interface PanelController {
 export interface GeometryStore {
   Get(): PanelGeometry
   Set(value: PanelGeometry): void
-}
-
-function clamp(v: number, min: number, max: number): number {
-  if (!Number.isFinite(v)) return min
-  return Math.min(Math.max(v, min), Math.max(min, max))
 }
 
 export function createPanelController(store: GeometryStore, fire: () => void): PanelController {
@@ -84,11 +70,8 @@ export function createPanelController(store: GeometryStore, fire: () => void): P
         return
       }
       if (ev.phase === "move" && dragBase) {
-        const b = bounds()
-        patch({
-          x: clamp(dragBase.x + (ev.dx ?? 0), -geo.w + 80, b.maxX),
-          y: clamp(dragBase.y + (ev.dy ?? 0), 0, b.maxY),
-        })
+        const next = computeDrag(dragBase, ev.dx ?? 0, ev.dy ?? 0, geo.w, bounds())
+        patch({ x: next.x, y: next.y })
         return
       }
       if (ev.phase === "up") dragBase = null
@@ -100,18 +83,15 @@ export function createPanelController(store: GeometryStore, fire: () => void): P
         return
       }
       if (ev.phase === "move" && resizeBase) {
-        patch({
-          w: Math.max(MIN_W, resizeBase.w + (ev.dx ?? 0)),
-          h: Math.max(MIN_H, resizeBase.h + (ev.dy ?? 0)),
-        })
+        const next = computeResize(resizeBase, ev.dx ?? 0, ev.dy ?? 0)
+        patch({ w: next.w, h: next.h })
         return
       }
       if (ev.phase === "up") resizeBase = null
     },
     dock(side) {
       const geo = get()
-      const x = side === "left" ? 8 : Math.max(8, winW - geo.w - 8)
-      patch({ x })
+      patch({ x: computeDock(side, geo.w, winW) })
     },
     reset() {
       const geo = get()
