@@ -11,9 +11,10 @@ import {
   MIN_H,
   HEADER_H,
   computeDrag,
-  computeResize,
   computeDock,
+  computeEdgeResize,
   type PanelGeometry,
+  type ResizeEdge,
 } from "./panel-geometry.ts"
 
 export { DEFAULT_GEOMETRY, MIN_W, MIN_H, HEADER_H }
@@ -25,7 +26,7 @@ export interface PanelController {
   /** Window sizes - for clamp and dock (updated from slot props). */
   setWindowBounds(w: number, h: number): void
   onHeaderDrag(ev: { phase?: string; dx?: number; dy?: number }): void
-  onResizeDrag(ev: { phase?: string; dx?: number; dy?: number }): void
+  onEdgeDrag(edge: ResizeEdge, ev: { phase?: string; dx?: number; dy?: number }): void
   dock(side: "left" | "right"): void
   reset(): void
   toggleCollapse(): void
@@ -41,7 +42,8 @@ export function createPanelController(store: GeometryStore, fire: () => void): P
   let winW = 1600
   let winH = 900
   let dragBase: { x: number; y: number } | null = null
-  let resizeBase: { w: number; h: number } | null = null
+  let edgeBase: { x: number; y: number; w: number; h: number } | null = null
+  let edgeKind: ResizeEdge | null = null
 
   const get = (): PanelGeometry => store.Get()
 
@@ -76,18 +78,22 @@ export function createPanelController(store: GeometryStore, fire: () => void): P
       }
       if (ev.phase === "up") dragBase = null
     },
-    onResizeDrag(ev) {
+    onEdgeDrag(edge, ev) {
       const geo = get()
       if (ev.phase === "down") {
-        resizeBase = { w: geo.w, h: geo.h }
+        edgeKind = edge
+        edgeBase = { x: geo.x, y: geo.y, w: geo.w, h: geo.h }
         return
       }
-      if (ev.phase === "move" && resizeBase) {
-        const next = computeResize(resizeBase, ev.dx ?? 0, ev.dy ?? 0)
-        patch({ w: next.w, h: next.h })
+      if (ev.phase === "move" && edgeBase && edgeKind === edge) {
+        const next = computeEdgeResize(edge, edgeBase, ev.dx ?? 0, ev.dy ?? 0)
+        patch({ x: next.x, y: next.y, w: next.w, h: next.h })
         return
       }
-      if (ev.phase === "up") resizeBase = null
+      if (ev.phase === "up") {
+        edgeBase = null
+        edgeKind = null
+      }
     },
     dock(side) {
       const geo = get()
@@ -193,16 +199,59 @@ export function buildPanelFrame(
     ])
   }
 
-  const resizeHandle = ui.frame(
+  // Resize zones must be flow elements, not pinned frames: empirically
+  // (OpenCode 2.6.6, physical drag test) pinned frames never receive the
+  // onDrag gesture, while flow containers (the header) do. The east/south
+  // strips plus a south-east corner grip give window-like resizing; the
+  // geometry math lives in panel-geometry.ts.
+  const dragEdge = (edge: ResizeEdge) =>
+    view.Handler((ev) => controller.onEdgeDrag(edge, ev as { phase?: string; dx?: number; dy?: number }))
+
+  // Layout notes (empirical, OpenCode 2.6.6):
+  // - pinned frames never receive onDrag; resize zones must be flow elements;
+  // - inner boxes need explicit w:"full" or they collapse to zero width and
+  //   the strip becomes ungrabbable;
+  // - a later sibling paints on top, so the SE grip lives at the bottom of
+  //   the east strip and the south strip stays in the left column (no
+  //   overlap that would swallow the corner).
+  // East strip: plain box with an explicit height ("full" on the row cross
+  // axis empirically collapses the strip to zero hit area). The SE grip is
+  // the last child of the south strip so it paints on top of it.
+  const eastStrip = ui.box({
+    key: "lr-east-strip",
+    w: 10,
+    h: geo.h,
+    cursor: "ew-resize",
+    help: "Потянуть: размер по ширине",
+    onDrag: dragEdge("e"),
+  })
+
+  const southStrip = ui.row(
     {
-      pin: { right: 0, bottom: 0 },
-      w: 18,
-      h: 18,
-      cursor: "nwse-resize",
-      onDrag: view.Handler((ev) => controller.onResizeDrag(ev as { phase?: string; dx?: number; dy?: number })),
+      key: "lr-south-strip",
+      w: "full",
+      h: 8,
+      cursor: "ns-resize",
+      help: "Потянуть: размер по высоте",
+      onDrag: dragEdge("s"),
     },
-    [ui.text("◢", { size: 9, color: "text-weaker" })],
+    [
+      ui.box({ key: "lr-south-mid", w: "full", grow: 1 }),
+      ui.box({ key: "lr-se-grip", w: 14, h: 8, cursor: "nwse-resize", help: "Потянуть: размер по обеим осям", onDrag: dragEdge("se") }),
+    ],
   )
+
+  // Wrap the east strip in a col: onDrag children of a row empirically do
+  // not receive gestures, children of a col do (the header/south prove it).
+  const eastWrap = ui.col({ w: 10 }, [eastStrip])
+  // minW:0 + shrink are essential: the header's natural width (~560) would
+  // otherwise keep leftCol wide, overflow mainRow past the panel and push
+  // the east strip outside the clip (ungrabbable).
+  const leftCol = ui.col(
+    { grow: 1, minW: 0, shrink: true },
+    [header, ui.divider(), ui.col({ grow: 1, minW: 0, shrink: true }, options.children), southStrip],
+  )
+  const mainRow = ui.row({ grow: 1, w: "full", minW: 0 }, [leftCol, eastWrap])
 
   return ui.box({ w: "full", h: "full" }, [
     ui.col(
@@ -216,7 +265,7 @@ export function buildPanelFrame(
         radius: 8,
         clip: true,
       },
-      [header, ui.divider(), ...options.children, resizeHandle],
+      [mainRow],
     ),
   ])
 }

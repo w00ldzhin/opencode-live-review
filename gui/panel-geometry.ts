@@ -60,6 +60,36 @@ export function computeResize(
   }
 }
 
+export type ResizeEdge = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw"
+
+/**
+ * New geometry during an edge/corner resize drag.
+ *
+ * East/south edges grow like the corner handle; west/north edges keep the
+ * opposite edge fixed (x/y are derived so x + w and y + h stay constant),
+ * which also keeps the grabbed edge reachable when the size hits the MIN
+ * floor.
+ */
+export function computeEdgeResize(
+  edge: ResizeEdge,
+  base: { x: number; y: number; w: number; h: number },
+  dx: number,
+  dy: number,
+): { x: number; y: number; w: number; h: number } {
+  let { x, y, w, h } = base
+  if (edge.includes("e")) w = Math.max(MIN_W, base.w + dx)
+  if (edge.includes("w")) {
+    w = Math.max(MIN_W, base.w - dx)
+    x = base.x + (base.w - w)
+  }
+  if (edge.includes("s")) h = Math.max(MIN_H, base.h + dy)
+  if (edge.includes("n")) {
+    h = Math.max(MIN_H, base.h - dy)
+    y = base.y + (base.h - h)
+  }
+  return { x, y, w, h }
+}
+
 /** X position for docking to a window edge. */
 export function computeDock(side: "left" | "right", panelW: number, winW: number): number {
   return side === "left" ? 8 : Math.max(8, winW - panelW - 8)

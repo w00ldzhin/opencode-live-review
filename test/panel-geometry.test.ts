@@ -7,6 +7,7 @@ import {
   computeDrag,
   computeResize,
   computeDock,
+  computeEdgeResize,
   MIN_W,
   MIN_H,
   DEFAULT_GEOMETRY,
@@ -77,4 +78,44 @@ test("computeDock: left and right edges", () => {
 test("DEFAULT_GEOMETRY is within minimums", () => {
   assert.ok(DEFAULT_GEOMETRY.w >= MIN_W);
   assert.ok(DEFAULT_GEOMETRY.h >= MIN_H);
+});
+
+test("computeEdgeResize: east/south edges grow like the corner", () => {
+  const base = { x: 100, y: 100, w: 400, h: 500 };
+  const e = computeEdgeResize("e", base, 120, 0);
+  assert.equal(e.w, 520);
+  assert.equal(e.h, 500);
+  assert.equal(e.x, 100);
+  assert.equal(e.y, 100);
+  const s = computeEdgeResize("s", base, 0, 80);
+  assert.equal(s.h, 580);
+  assert.equal(s.w, 400);
+});
+
+test("computeEdgeResize: west/north edges keep the opposite edge fixed", () => {
+  const base = { x: 100, y: 100, w: 400, h: 500 };
+  const wst = computeEdgeResize("w", base, -100, 0);
+  assert.equal(wst.w, 500);
+  assert.equal(wst.x, 0); // right edge stays at 500
+  assert.equal(wst.x + wst.w, base.x + base.w);
+  const north = computeEdgeResize("n", base, 0, -50);
+  assert.equal(north.h, 550);
+  assert.equal(north.y, 50);
+  assert.equal(north.y + north.h, base.y + base.h); // bottom edge stays
+});
+
+test("computeEdgeResize: shrinking stops at MIN and keeps the opposite edge", () => {
+  const base = { x: 100, y: 100, w: 400, h: 500 };
+  const tiny = computeEdgeResize("w", base, 10000, 0);
+  assert.equal(tiny.w, MIN_W);
+  assert.equal(tiny.x + tiny.w, base.x + base.w);
+  const tinyN = computeEdgeResize("n", base, 0, 10000);
+  assert.equal(tinyN.h, MIN_H);
+  assert.equal(tinyN.y + tinyN.h, base.y + base.h);
+});
+
+test("computeEdgeResize: corners combine both axes", () => {
+  const base = { x: 100, y: 100, w: 400, h: 500 };
+  const nw = computeEdgeResize("nw", base, -50, -50);
+  assert.deepEqual(nw, { x: 50, y: 50, w: 450, h: 550 });
 });
