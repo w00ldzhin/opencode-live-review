@@ -42,6 +42,7 @@ import {
   DEFAULT_PERFORMANCE_STATE,
   type PerformanceTabState,
   type PerformanceView,
+  type SessionCompareEntry,
 } from "./tabs/performance.ts"
 
 const RPC_ID = "live-review"
@@ -72,6 +73,11 @@ interface AppState {
   timelinePathFilter: string
   historyEnabled: boolean
   subagentAttempt: number
+  /** All known sessions for the comparison view. */
+  sessions: SessionCompareEntry[]
+  /** Session ids selected for comparison (max 3). */
+  compareIds: string[]
+  sessionsAttempt: number
 }
 
 export default plugin.defineWindow((ctx) => {
@@ -110,6 +116,9 @@ export default plugin.defineWindow((ctx) => {
     timelinePathFilter: "",
     historyEnabled: true,
     subagentAttempt: 0,
+    sessions: [],
+    compareIds: [],
+    sessionsAttempt: 0,
   }
 
   // ---- RPC helpers ----------------------------------------------------
@@ -348,6 +357,75 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
+  // ---- Sessions list (comparison view) -----------------------------------
+
+  function loadSessions(): void {
+    const attempt = app.sessionsAttempt + 1
+    app.sessionsAttempt = attempt
+    if (!Server.IsLive()) return
+    task.spawn(async () => {
+      try {
+        const out = await rpcCall("listSessions", {})
+        const raw = Array.isArray(out?.sessions) ? (out!.sessions as Array<Record<string, unknown>>) : []
+        // Preserve loaded metrics for sessions already compared.
+        const prev = new Map(app.sessions.map((s) => [s.sessionId, s]))
+        const sessions: SessionCompareEntry[] = raw.map((s) => {
+          const sessionId = typeof s.sessionId === "string" ? s.sessionId : ""
+          const old = prev.get(sessionId)
+          return {
+            sessionId,
+            title: typeof s.title === "string" ? s.title : null,
+            isRoot: s.isRoot === true,
+            lastActivityAt: typeof s.lastActivityAt === "number" ? s.lastActivityAt : null,
+            changeCount: typeof s.changeCount === "number" ? s.changeCount : 0,
+            toolCount: typeof s.toolCount === "number" ? s.toolCount : 0,
+            metrics: old?.metrics,
+            usage: old?.usage,
+            loaded: old?.loaded,
+          }
+        })
+        if (attempt !== app.sessionsAttempt) return
+        app.sessions = sessions
+        // Reload metrics for already-selected comparison sessions.
+        void loadCompareSnapshots()
+        changed.Fire()
+      } catch {
+        // Passive.
+      }
+    })
+  }
+
+  function loadCompareSnapshots(): void {
+    if (!Server.IsLive() || app.compareIds.length === 0) return
+    const targets = app.sessions.filter((s) => app.compareIds.includes(s.sessionId) && !s.loaded)
+    if (targets.length === 0) return
+    task.spawn(async () => {
+      for (const entry of targets) {
+        try {
+          const out = await rpcCall("snapshot", { sessionId: entry.sessionId })
+          entry.metrics = (out?.metrics as MetricsData | null | undefined) ?? null
+          entry.usage = (out?.session as Record<string, unknown> | null | undefined)?.usage as UsageEntry | null | undefined ?? null
+          entry.loaded = true
+        } catch {
+          entry.loaded = true
+          entry.metrics = null
+        }
+      }
+      changed.Fire()
+    })
+  }
+
+  function toggleCompare(sessionId: string): void {
+    const idx = app.compareIds.indexOf(sessionId)
+    if (idx >= 0) {
+      app.compareIds.splice(idx, 1)
+    } else if (app.compareIds.length < 3) {
+      app.compareIds.push(sessionId)
+      void loadCompareSnapshots()
+    }
+    changed.Fire()
+  }
+
   // Live updates from the server.
   Server.OnEvent(`rpc.${RPC_ID}.`).Connect((event) => {
     const data = event.data as { sessionId?: string; kind?: string; seq?: number } | undefined
@@ -528,6 +606,7 @@ export default plugin.defineWindow((ctx) => {
             onChange: view.Handler((ev) => {
               app.tab = (ev.value ?? "diff") as TabId
               if (app.tab === "timeline") loadSubagents(app.sessionId)
+              if (app.tab === "performance") loadSessions()
               changed.Fire()
             }),
           }),
@@ -646,10 +725,13 @@ export default plugin.defineWindow((ctx) => {
               usage: app.usage,
               metrics: app.metrics,
               sessionId: app.sessionId,
+              sessions: app.sessions,
+              compareIds: app.compareIds,
               state: app.perfUi,
               actions: {
                 setView(v: PerformanceView) {
                   app.perfUi.view = v
+                  if (v === "compare" && app.sessions.length === 0) loadSessions()
                   changed.Fire()
                 },
                 selectRequest(key) {
@@ -659,6 +741,9 @@ export default plugin.defineWindow((ctx) => {
                 selectTool(key) {
                   app.perfUi.selectedToolKey = key
                   changed.Fire()
+                },
+                toggleCompare(sessionId) {
+                  toggleCompare(sessionId)
                 },
               },
             },

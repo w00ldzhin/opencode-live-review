@@ -13,7 +13,7 @@ import type { StepEntry, ToolEntry, RetryEntry, CompactionEntry, MetricsData, Us
 import { toolStatusMeta, toolDisplayName } from "../model.ts"
 import { formatTime, formatDuration, formatNumber, formatTokens, formatCost } from "../format.ts"
 
-export type PerformanceView = "requests" | "tools" | "time"
+export type PerformanceView = "requests" | "tools" | "time" | "graphs" | "compare"
 
 export interface PerformanceTabState {
   view: PerformanceView
@@ -27,6 +27,20 @@ export const DEFAULT_PERFORMANCE_STATE: PerformanceTabState = {
   selectedToolKey: null,
 }
 
+/** A session entry for the comparison view (summary + lazily loaded metrics). */
+export interface SessionCompareEntry {
+  sessionId: string
+  title: string | null
+  isRoot: boolean
+  lastActivityAt: number | null
+  changeCount: number
+  toolCount: number
+  /** Loaded on demand when selected for comparison. */
+  metrics?: MetricsData | null
+  usage?: UsageEntry | null
+  loaded?: boolean
+}
+
 export interface PerformanceTabContext {
   steps: StepEntry[]
   tools: ToolEntry[]
@@ -35,11 +49,16 @@ export interface PerformanceTabContext {
   usage: UsageEntry | null
   metrics: MetricsData | null
   sessionId: string | null
+  /** All known sessions (including restored) for comparison. */
+  sessions: SessionCompareEntry[]
+  /** Session ids selected for comparison (max 3). */
+  compareIds: string[]
   state: PerformanceTabState
   actions: {
     setView(v: PerformanceView): void
     selectRequest(key: string | null): void
     selectTool(key: string | null): void
+    toggleCompare(sessionId: string): void
   }
 }
 
@@ -290,6 +309,149 @@ function timeView(ctx: PerformanceTabContext): UiNode {
   ])
 }
 
+function graphsView(ctx: PerformanceTabContext): UiNode {
+  // Chronological order for the charts.
+  const steps = [...ctx.steps].sort((a, b) => a.startedAt - b.startedAt)
+  const labels: string[] = []
+  const tpsValues: number[] = []
+  const tokenValues: number[] = []
+  for (const s of steps) {
+    const tps = stepTps(s)
+    labels.push(formatTime(s.startedAt))
+    tpsValues.push(tps !== null ? Math.round(tps) : 0)
+    tokenValues.push(s.tokens ? (s.tokens.output ?? 0) + (s.tokens.reasoning ?? 0) : 0)
+  }
+  if (steps.length === 0) {
+    return ui.col({ w: "full", grow: 1, center: true }, [
+      ui.text("Нет шагов модели для графиков.", { size: 11, color: "text-weak" }),
+    ])
+  }
+  return ui.col({ w: "full", grow: 1, minH: 0, gap: 4 }, [
+    ui.text("Скорость генерации, ток/с по шагам", { size: 11, weight: "medium", px: 10, pt: 6 }),
+    ui.text("(выход+reasoning) / (конец − первый токен); 0 = шаг без данных", { size: 9, color: "text-weaker", px: 10 }),
+    ui.chart({
+      kind: "line",
+      labels,
+      series: [{ name: "t/s", values: tpsValues, color: "accent" }],
+      w: "full",
+      h: 130,
+      px: 10,
+    }),
+    ui.divider(),
+    ui.text("Токены на шаг (выход + reasoning)", { size: 11, weight: "medium", px: 10 }),
+    ui.chart({
+      kind: "bar",
+      labels,
+      series: [{ name: "tokens", values: tokenValues, color: "status-success" }],
+      w: "full",
+      h: 130,
+      px: 10,
+    }),
+  ])
+}
+
+function compareView(ctx: PerformanceTabContext, view: View): UiNode {
+  const sessions = ctx.sessions
+  const compareIds = ctx.compareIds
+
+  if (sessions.length === 0) {
+    return ui.col({ w: "full", grow: 1, center: true }, [
+      ui.text("Нет известных сессий для сравнения.", { size: 11, color: "text-weak" }),
+    ])
+  }
+
+  // Session list with compare toggles (max 3). Rows are built inside
+  // renderRow (virtualList forbids reusing nodes from an earlier render).
+  const buildRow = (i: number): UiNode => {
+    const sess = sessions[i]
+    if (!sess) return ui.box({ w: "full", h: 34 })
+    const selected = compareIds.includes(sess.sessionId)
+    return ui.row(
+      {
+        h: 34,
+        px: 10,
+        gap: 6,
+        align: "center",
+        cursor: "pointer",
+        hover: "surface-hover",
+        fill: selected ? "surface-selected" : undefined,
+        onPress: view.Handler(() => ctx.actions.toggleCompare(sess.sessionId)),
+      },
+      [
+        ui.text(selected ? "✓" : "○", { size: 12, color: selected ? "status-success" : "text-weaker" }),
+        ui.text(sess.title ?? sess.sessionId.slice(0, 14), { size: 11, color: "text-base" }),
+        sess.isRoot ? ui.box({ w: 0, h: 0 }) : ui.text("субагент", { size: 9, color: "status-info" }),
+        ui.spacer(),
+        ui.text(`инстр ${sess.toolCount} · изм ${sess.changeCount}`, { size: 9, color: "text-weaker" }),
+        sess.lastActivityAt ? ui.text(formatTime(sess.lastActivityAt), { size: 9, color: "text-weaker" }) : ui.box({ w: 0, h: 0 }),
+      ],
+    )
+  }
+
+  // Comparison table for the selected sessions (loaded metrics).
+  const selectedSessions = compareIds
+    .map((id) => sessions.find((s) => s.sessionId === id))
+    .filter((s): s is SessionCompareEntry => Boolean(s))
+
+  const comparisonNodes: UiNode[] = []
+  if (selectedSessions.length > 0) {
+    const row = (label: string, get: (s: SessionCompareEntry) => string): UiNode =>
+      ui.row({ px: 10, py: 2, gap: 6 }, [
+        ui.text(label, { size: 10, color: "text-weak", w: 120 }),
+        ...selectedSessions.map((s) => ui.text(get(s), { size: 10, color: "text-base", grow: 1 })),
+      ])
+    const header = ui.row({ px: 10, py: 4, gap: 6 }, [
+      ui.text("", { size: 10, w: 120 }),
+      ...selectedSessions.map((s) =>
+        ui.text(s.title ?? s.sessionId.slice(0, 12), { size: 10, weight: "semibold", color: "text-base", grow: 1, truncate: true }),
+      ),
+    ])
+    comparisonNodes.push(
+      ui.text("Сравнение выбранных сессий", { size: 11, weight: "medium", px: 10, pt: 8 }),
+      header,
+      ui.divider(),
+      row("TTFT avg", (s) => {
+        const v = s.metrics?.steps.ttftMs.avg
+        return v !== null && v !== undefined ? formatDuration(v) : s.loaded ? "N/A" : "…"
+      }),
+      row("t/s avg", (s) => {
+        const v = s.metrics?.steps.tps.avg
+        return v !== null && v !== undefined ? String(v) : s.loaded ? "N/A" : "…"
+      }),
+      row("Шагов", (s) => (s.metrics ? String(s.metrics.steps.count) : s.loaded ? "0" : "…")),
+      row("Токены Σ", (s) => {
+        const t = s.metrics?.steps.tokens
+        return t ? formatNumber(t.input + t.output + t.reasoning) : s.loaded ? "0" : "…"
+      }),
+      row("Инструменты", (s) => {
+        const t = s.metrics?.tools
+        return t ? `${t.success}/${t.total}` : s.loaded ? "0" : "…"
+      }),
+      row("Изменений", (s) => String(s.changeCount)),
+      row("Цена Σ", (s) => (s.usage ? formatCost(s.usage.costUSD) : s.loaded ? "$0" : "…")),
+    )
+  } else {
+    comparisonNodes.push(
+      ui.text("Выберите до трёх сессий выше для сравнения метрик.", { size: 10, color: "text-weak", px: 10, py: 8 }),
+    )
+  }
+
+  return ui.col({ w: "full", grow: 1, minH: 0, gap: 0 }, [
+    ui.text("Сессии (включая восстановленные после перезапуска)", { size: 10, color: "text-weaker", px: 10, pt: 6 }),
+    ui.virtualList({
+      w: "full",
+      h: Math.min(160, sessions.length * 34),
+      count: Math.min(sessions.length, 30),
+      estimatedRowHeight: 34,
+      version: `${sessions.length}:${compareIds.join(",")}`,
+      rowKey: (i: number) => sessions[i]?.sessionId ?? String(i),
+      renderRow: (i: number) => buildRow(i),
+    }),
+    ui.divider(),
+    ...comparisonNodes,
+  ])
+}
+
 export function renderPerformanceTab(ctx: PerformanceTabContext, view: View): UiNode {
   const m = ctx.metrics
   const s = ctx.state
@@ -320,7 +482,15 @@ export function renderPerformanceTab(ctx: PerformanceTabContext, view: View): Ui
   ])
 
   const content =
-    s.view === "requests" ? requestsView(ctx, view) : s.view === "tools" ? toolsView(ctx, view) : timeView(ctx)
+    s.view === "requests"
+      ? requestsView(ctx, view)
+      : s.view === "tools"
+        ? toolsView(ctx, view)
+        : s.view === "time"
+          ? timeView(ctx)
+          : s.view === "graphs"
+            ? graphsView(ctx)
+            : compareView(ctx, view)
 
   return ui.col({ w: "full", grow: 1, minH: 0, gap: 0 }, [
     ui.row({ px: 8, py: 6, gap: 6, align: "center" }, [
@@ -330,6 +500,8 @@ export function renderPerformanceTab(ctx: PerformanceTabContext, view: View): Ui
           { id: "requests", label: "Запросы" },
           { id: "tools", label: "Инструменты" },
           { id: "time", label: "Время" },
+          { id: "graphs", label: "Графики" },
+          { id: "compare", label: "Сравнение" },
         ],
         onChange: view.Handler((ev) => ctx.actions.setView((ev.value ?? "requests") as PerformanceView)),
       }),
