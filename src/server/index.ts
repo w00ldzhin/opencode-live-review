@@ -84,9 +84,41 @@ interface RuntimeState {
   pendingUpdates: Map<string, { kind: string; seq: number }>
   /** Own file system observer (covers terminal changes). */
   watcher: WatchManager | null
+  /** Number of currently loaded plugin instances. */
+  live: number
+  /** Token of the instance that currently owns the shared resources. */
+  ownerToken: symbol | null
+  /** RPC registrations of all loaded instances (the core keeps a stack). */
+  regs: RpcReg[]
+  /** Context of the last loaded instance (used for owner takeover). */
+  ctxRef: AnyCtx | null
+  /** Whether restore/backfill already ran for this runtime. */
+  restored: boolean
 }
 
-const CODE_VERSION = "8"
+type RpcReg = { events: { emit: (...args: any[]) => Promise<void> }; dispose?: () => Promise<void> }
+
+/** Loose shape of the plugin context (the real type comes from @opencode/plugin). */
+type AnyCtx = {
+  app: { version: string }
+  location: { directory: string }
+  storage: StorageCtx
+  event: {
+    subscribe: (input: { types: readonly string[]; signal: AbortSignal }) => AsyncIterable<unknown>
+  }
+  tool: {
+    hook: (name: string, fn: (event: unknown) => Promise<void>) => Promise<{ dispose: () => Promise<void> }>
+  }
+  rpc: {
+    register: (
+      ns: unknown,
+      impls: Record<string, (input: unknown) => Promise<unknown>>,
+    ) => Promise<RpcReg>
+  }
+  session: unknown
+}
+
+const CODE_VERSION = "9"
 
 interface StorageCtx {
   get: (key: string) => Promise<unknown>
@@ -123,11 +155,13 @@ function createRuntime(): RuntimeState {
     flushTimer: null,
     pendingUpdates: new Map(),
     watcher: null,
+    live: 0,
+    ownerToken: null,
+    regs: [],
+    ctxRef: null,
+    restored: false,
   }
-  rt.watcher = new WatchManager({
-    onFileEvent: (absPath: string) => rt.collector.noteExternalFileChange(absPath),
-    log: (msg: string) => console.log(LOG_PREFIX, msg),
-  })
+  rt.watcher = attachWatcher(rt)
   return rt
 }
 
@@ -338,6 +372,118 @@ function sessionIdOf(event: Ever): string | undefined {
   return typeof sid === "string" ? sid : undefined
 }
 
+function attachWatcher(rt: RuntimeState): WatchManager {
+  return new WatchManager({
+    onFileEvent: (absPath: string) => rt.collector.noteExternalFileChange(absPath),
+    log: (msg: string) => console.log(LOG_PREFIX, msg),
+  })
+}
+
+// GUI notifications (throttling: at most one batch per 300 ms per session).
+function notifyUpdated(rt: RuntimeState, sessionId: string, type: string): void {
+  const state = rt.collector.getSession(sessionId)
+  const seq = state?.seq ?? 0
+  const parts = type.split(".")
+  const kind = parts.length > 1 ? parts.slice(1).join(".") : type
+  rt.pendingUpdates.set(sessionId, { kind, seq })
+  if (rt.flushTimer || !rt.reg) return
+  rt.flushTimer = setTimeout(() => {
+    rt.flushTimer = null
+    const entries = [...rt.pendingUpdates.entries()]
+    rt.pendingUpdates.clear()
+    void (async () => {
+      for (const [sid, info] of entries) {
+        try {
+          await rt.reg?.events.emit("updated", { sessionId: sid, kind: info.kind, seq: info.seq })
+        } catch {
+          // GUI may have disconnected - not critical.
+        }
+      }
+    })()
+  }, NOTIFY_THROTTLE_MS)
+  if (rt.flushTimer && "unref" in rt.flushTimer) {
+    ;(rt.flushTimer as { unref: () => void }).unref()
+  }
+}
+
+function scheduleSave(rt: RuntimeState): void {
+  if (!rt.owner || rt.saveTimer) return
+  rt.saveTimer = setTimeout(() => {
+    rt.saveTimer = null
+    void saveToStorage(rt)
+  }, SAVE_DEBOUNCE_MS)
+  if (rt.saveTimer && "unref" in rt.saveTimer) {
+    ;(rt.saveTimer as { unref: () => void }).unref()
+  }
+}
+
+/**
+ * Makes this runtime the owner of the shared resources: event subscription,
+ * storage and watcher. Called for the first loaded instance and, when the
+ * owner leaves while other instances are still loaded, for a survivor
+ * (otherwise a hot reload or a workspace switch would leave the plugin
+ * passive with no event subscription).
+ */
+async function initOwnerResources(rt: RuntimeState, ctx: AnyCtx, token: symbol): Promise<void> {
+  rt.owner = true
+  rt.ownerToken = token
+  rt.controller = new AbortController()
+  rt.storageCtx = ctx.storage
+  if (!rt.restored) {
+    rt.restored = true
+    await restoreFromStorage(rt)
+    await backfillExistingSessions(rt, ctx)
+  }
+  // Watch the directories of restored/known sessions.
+  for (const summary of rt.collector.listSessions()) {
+    if (summary.directory) rt.watcher?.ensure(summary.directory)
+  }
+  const controller = rt.controller
+  void (async () => {
+    try {
+      for await (const raw of ctx.event.subscribe({
+        types: [...EVENT_TYPES],
+        signal: controller.signal,
+      })) {
+        const event = raw as Ever
+        // Session directory before applyEvent (for release on archived/deleted).
+        const sid = sessionIdOf(event)
+        let dirBefore: string | undefined
+        if (sid && (event.type === "session.archived" || event.type === "session.deleted")) {
+          dirBefore = rt.collector.getSession(sid)?.directory
+        }
+        try {
+          await rt.collector.applyEvent(event)
+        } catch (cause) {
+          console.log(LOG_PREFIX, "applyEvent failed:", String(cause))
+        }
+        // FS watching: directory of the new session; release on deletion.
+        if (event.type === "session.created") {
+          const data = event.data as Record<string, unknown> | undefined
+          const loc = data?.location as Record<string, unknown> | undefined
+          const dir =
+            (typeof loc?.directory === "string" ? loc.directory : undefined) ??
+            (typeof event.location?.directory === "string" ? event.location.directory : undefined)
+          if (dir) rt.watcher?.ensure(dir)
+        }
+        if ((event.type === "session.archived" || event.type === "session.deleted") && dirBefore) {
+          rt.watcher?.release(dirBefore)
+        }
+        if (sid) notifyUpdated(rt, sid, event.type)
+        if (event.type === "session.idle") {
+          void saveToStorage(rt)
+        } else {
+          scheduleSave(rt)
+        }
+      }
+    } catch (cause) {
+      if (!controller.signal.aborted) {
+        console.log(LOG_PREFIX, "event stream stopped:", String(cause))
+      }
+    }
+  })()
+}
+
 // ---- Plugin ---------------------------------------------------------------
 
 export default Plugin.define({
@@ -345,9 +491,15 @@ export default Plugin.define({
   async setup(ctx) {
     const g = globalThis as Record<string, unknown>
     let rt = g[GLOBAL_KEY] as RuntimeState | undefined
-    // Hot-reload with different code: save the old state and release the
-    // old runtime; a new one is created next (on the new code).
-    if (rt && rt.codeVersion !== CODE_VERSION) {
+    // Hot-reload with different code (or a runtime left by an intermediate
+    // build whose shape differs): save the old state and release the old
+    // runtime; a new one is created next (on the new code).
+    const stale =
+      !rt ||
+      rt.codeVersion !== CODE_VERSION ||
+      !Array.isArray(rt.regs) ||
+      typeof rt.live !== "number"
+    if (rt && stale) {
       if (rt.storageCtx) {
         try {
           await saveToStorage(rt)
@@ -357,118 +509,28 @@ export default Plugin.define({
       }
       rt.controller?.abort()
       rt.watcher?.closeAll()
-      try {
-        await rt.reg?.dispose?.()
-      } catch {
-        // already removed
+      for (const r of Array.isArray(rt.regs) ? rt.regs : []) {
+        try {
+          await r.dispose?.()
+        } catch {
+          // already removed
+        }
       }
+      rt.regs = []
       rt = undefined
     }
-    let isFirst = false
     if (!rt) {
       rt = createRuntime()
       g[GLOBAL_KEY] = rt
-      isFirst = true
-    } else {
-      isFirst = !rt.owner
     }
-    if (isFirst) {
-      rt.owner = true
-      rt.controller = new AbortController()
-      rt.storageCtx = ctx.storage as StorageCtx
-      await restoreFromStorage(rt)
-      await backfillExistingSessions(rt, ctx)
-      // Watch the directories of restored/known sessions.
-      for (const summary of rt.collector.listSessions()) {
-        if (summary.directory) rt.watcher?.ensure(summary.directory)
-      }
-    }
-
-    // GUI notifications (throttling: at most one batch per 300 ms per session).
-    const notifyUpdated = (sessionId: string, type: string): void => {
-      const state = rt.collector.getSession(sessionId)
-      const seq = state?.seq ?? 0
-      const parts = type.split(".")
-      const kind = parts.length > 1 ? parts.slice(1).join(".") : type
-      rt.pendingUpdates.set(sessionId, { kind, seq })
-      if (rt.flushTimer || !rt.reg) return
-      rt.flushTimer = setTimeout(() => {
-        rt.flushTimer = null
-        const entries = [...rt.pendingUpdates.entries()]
-        rt.pendingUpdates.clear()
-        void (async () => {
-          for (const [sid, info] of entries) {
-            try {
-              await rt.reg?.events.emit("updated", { sessionId: sid, kind: info.kind, seq: info.seq })
-            } catch {
-              // GUI may have disconnected - not critical.
-            }
-          }
-        })()
-      }, NOTIFY_THROTTLE_MS)
-      if (rt.flushTimer && "unref" in rt.flushTimer) {
-        ;(rt.flushTimer as { unref: () => void }).unref()
-      }
-    }
-
-    const scheduleSave = (): void => {
-      if (!rt.owner || rt.saveTimer) return
-      rt.saveTimer = setTimeout(() => {
-        rt.saveTimer = null
-        void saveToStorage(rt)
-      }, SAVE_DEBOUNCE_MS)
-      if (rt.saveTimer && "unref" in rt.saveTimer) {
-        ;(rt.saveTimer as { unref: () => void }).unref()
-      }
-    }
-
-    // Event subscription - only for the runtime owner.
-    if (isFirst && rt.controller) {
-      const controller = rt.controller
-      void (async () => {
-        try {
-          for await (const raw of ctx.event.subscribe({
-            types: [...EVENT_TYPES],
-            signal: controller.signal,
-          })) {
-            const event = raw as Ever
-            // Session directory before applyEvent (for release on archived/deleted).
-            const sid = sessionIdOf(event)
-            let dirBefore: string | undefined
-            if (sid && (event.type === "session.archived" || event.type === "session.deleted")) {
-              dirBefore = rt.collector.getSession(sid)?.directory
-            }
-            try {
-              await rt.collector.applyEvent(event)
-            } catch (cause) {
-              console.log(LOG_PREFIX, "applyEvent failed:", String(cause))
-            }
-            // FS watching: directory of the new session; release on deletion.
-            if (event.type === "session.created") {
-              const data = event.data as Record<string, unknown> | undefined
-              const loc = data?.location as Record<string, unknown> | undefined
-              const dir =
-                (typeof loc?.directory === "string" ? loc.directory : undefined) ??
-                (typeof event.location?.directory === "string" ? event.location.directory : undefined)
-              if (dir) rt.watcher?.ensure(dir)
-            }
-            if ((event.type === "session.archived" || event.type === "session.deleted") && dirBefore) {
-              rt.watcher?.release(dirBefore)
-            }
-            if (sid) notifyUpdated(sid, event.type)
-            if (event.type === "session.idle") {
-              void saveToStorage(rt)
-            } else {
-              scheduleSave()
-            }
-          }
-        } catch (cause) {
-          if (!controller.signal.aborted) {
-            console.log(LOG_PREFIX, "event stream stopped:", String(cause))
-          }
-        }
-      })()
-    }
+    rt.live++
+    const ctxAny = ctx as unknown as AnyCtx
+    rt.ctxRef = ctxAny
+    // The first instance owns the shared resources; later instances are
+    // passive collectors until the owner leaves (see the dispose below).
+    const isFirst = rt.live === 1
+    const token = Symbol("live-review-owner")
+    if (isFirst) await initOwnerResources(rt, ctxAny, token)
 
     // execute.before hook: tool name + file before-state.
     // Read-only; on any error or timeout the watching continues.
@@ -516,10 +578,11 @@ export default Plugin.define({
       }
     })
 
-    // RPC - only for the runtime owner.
-    let reg: RuntimeState["reg"] = null
-    if (isFirst) {
-      reg = (await ctx.rpc.register(LiveReview, {
+    // RPC: every instance registers its own entry against the shared runtime.
+    // The core keeps a stack of registrations per namespace, so disposing one
+    // instance removes only its own entry and the RPC stays available as long
+    // as any instance is loaded.
+    const reg = (await ctx.rpc.register(LiveReview, {
         listSessions: async () => {
           return pruneUndefined({ sessions: rt.collector.listSessions() })
         },
@@ -567,12 +630,12 @@ export default Plugin.define({
           const result = patch
             ? rt.collector.setSettings(patch as Partial<Settings>)
             : rt.collector.getSettings()
-          scheduleSave()
+          scheduleSave(rt)
           return { settings: result }
         },
-      })) as RuntimeState["reg"]
-      rt.reg = reg
-    }
+    })) as RpcReg
+    rt.regs.push(reg)
+    rt.reg = reg
 
     console.log(LOG_PREFIX, `loaded (owner=${isFirst}) in OpenCode ${ctx.app.version}, location ${ctx.location.directory}`)
 
@@ -582,23 +645,37 @@ export default Plugin.define({
       } catch {
         // already removed
       }
-      if (!rt.owner) return
-      // The owner is leaving: save and release resources.
+      // Remove only THIS instance's RPC entry; other instances keep theirs.
+      const idx = rt.regs.indexOf(reg)
+      if (idx >= 0) rt.regs.splice(idx, 1)
+      try {
+        await reg.dispose?.()
+      } catch {
+        // already removed
+      }
+      if (rt.reg === reg) rt.reg = rt.regs[rt.regs.length - 1] ?? null
+      rt.live = Math.max(0, rt.live - 1)
+      // Non-owner instances hold no shared resources: touching them here
+      // would tear down the owner (the "RPC is unavailable" bug).
+      if (rt.ownerToken !== token) return
+      // The owner is leaving: save and release shared resources.
       rt.controller?.abort()
+      rt.controller = null
       rt.watcher?.closeAll()
       if (rt.saveTimer) clearTimeout(rt.saveTimer)
       if (rt.flushTimer) clearTimeout(rt.flushTimer)
       rt.saveTimer = null
       rt.flushTimer = null
       await saveToStorage(rt)
-      try {
-        await rt.reg?.dispose?.()
-      } catch {
-        // already removed
-      }
-      rt.reg = null
       rt.owner = false
+      rt.ownerToken = null
       rt.storageCtx = null
+      // A survivor takes over collection so hot reloads and workspace
+      // switches never leave the plugin passive.
+      if (rt.live > 0 && rt.ctxRef) {
+        rt.watcher = attachWatcher(rt)
+        await initOwnerResources(rt, rt.ctxRef, Symbol("live-review-owner"))
+      }
     }
   },
 })

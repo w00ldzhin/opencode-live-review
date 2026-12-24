@@ -237,6 +237,18 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  // Self-healing retry: after an RPC failure the panel would otherwise stay
+  // stale until the next server event or session switch (a server-side
+  // recovery produces no event). One delayed re-attempt per error state.
+  let errorRetry: ReturnType<typeof setTimeout> | null = null
+  function scheduleErrorRetry(sessionId: string | null): void {
+    if (errorRetry !== null || typeof setTimeout !== "function") return
+    errorRetry = setTimeout(() => {
+      errorRetry = null
+      if (app.error !== null && app.sessionId === sessionId) loadSnapshot(sessionId)
+    }, 4000)
+  }
+
   function loadSnapshot(sessionId: string | null): void {
     const attempt = app.attempt + 1
     app.attempt = attempt
@@ -271,10 +283,12 @@ export default plugin.defineWindow((ctx) => {
           applySession(session, (output?.metrics as MetricsData | null | undefined) ?? null)
         } else {
           app.error = res.error ?? `HTTP ${res.status}`
+          scheduleErrorRetry(sessionId)
         }
       } catch (cause) {
         if (attempt !== app.attempt) return
         app.error = String(cause)
+        scheduleErrorRetry(sessionId)
       }
       changed.Fire()
     })
