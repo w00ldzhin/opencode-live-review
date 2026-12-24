@@ -10,21 +10,30 @@
 
 import ui from "@opencode/ui"
 import type { StepEntry, ToolEntry, RetryEntry, CompactionEntry, MetricsData, UsageEntry } from "../model.ts"
-import { toolStatusMeta, toolDisplayName } from "../model.ts"
+import { toolStatusMeta, toolDisplayName, modelKey, modelDisplayName, distinctModels, filterStepsByModel, modelSwitchPoints, lastNStats, type LastNStats } from "../model.ts"
 import { formatTime, formatDuration, formatNumber, formatTokens, formatCost } from "../format.ts"
 
-export type PerformanceView = "requests" | "tools" | "time" | "graphs" | "compare"
+export type PerformanceView = "requests" | "tools" | "time" | "graphs" | "compare" | "diagnostics"
 
 export interface PerformanceTabState {
   view: PerformanceView
   selectedRequestKey: string | null
   selectedToolKey: string | null
+  /** Фильтр по модели (provider/id). null = все модели. */
+  filterModel: string | null
+  /** Фильтр по variant модели. null = все variant. */
+  filterVariant: string | null
+  /** Статистика по последним N запросам: 5, 10, 20 или null = все. */
+  lastN: number | null
 }
 
 export const DEFAULT_PERFORMANCE_STATE: PerformanceTabState = {
   view: "requests",
   selectedRequestKey: null,
   selectedToolKey: null,
+  filterModel: null,
+  filterVariant: null,
+  lastN: null,
 }
 
 /** A session entry for the comparison view (summary + lazily loaded metrics). */
@@ -49,6 +58,8 @@ export interface PerformanceTabContext {
   usage: UsageEntry | null
   metrics: MetricsData | null
   sessionId: string | null
+  /** Сохранённая высота первой панели splitPane (точки, null = значение по умолчанию). */
+  perfSplitPaneSize: number | null
   /** All known sessions (including restored) for comparison. */
   sessions: SessionCompareEntry[]
   /** Session ids selected for comparison (max 3). */
@@ -59,6 +70,10 @@ export interface PerformanceTabContext {
     selectRequest(key: string | null): void
     selectTool(key: string | null): void
     toggleCompare(sessionId: string): void
+    setModelFilter(modelId: string | null): void
+    setVariantFilter(variant: string | null): void
+    setLastN(n: number | null): void
+    setSplitPaneSize(size: number): void
   }
 }
 
@@ -79,8 +94,65 @@ function metricCard(label: string, value: string, help?: string): UiNode {
 }
 
 function requestsView(ctx: PerformanceTabContext, view: View): UiNode {
-  const steps = [...ctx.steps].sort((a, b) => b.startedAt - a.startedAt)
+  // Применяем фильтры модели/variant и lastN.
+  let steps = filterStepsByModel(ctx.steps, ctx.state.filterModel ?? undefined, ctx.state.filterVariant ?? undefined)
+  steps = steps.sort((a, b) => b.startedAt - a.startedAt)
+  if (ctx.state.lastN) steps = steps.slice(0, ctx.state.lastN)
+
   const selected = steps.find((s) => `step:${s.assistantMessageID}` === ctx.state.selectedRequestKey) ?? steps[0] ?? null
+
+  // ---- Фильтры модели / variant / lastN ----
+  const models = distinctModels(ctx.steps)
+  const modelItems = models.map((m) => ({ id: m.key, label: m.label }))
+  const variants = [...new Set(ctx.steps.filter((s) => s.model?.variant).map((s) => s.model!.variant!))]
+  const variantItems = variants.map((v) => ({ id: v, label: v }))
+
+  const filterBar = ui.row(
+    { px: 10, py: 6, gap: 10, align: "center", wrap: true },
+    [
+      ui.text("Модель:", { size: 9, color: "text-weaker" }),
+      ui.segmented({
+        value: ctx.state.filterModel ?? "",
+        items: [{ id: "", label: "все" }, ...modelItems],
+        onChange: view.Handler((ev) => ctx.actions.setModelFilter((ev.value ?? "") || null)),
+      }),
+      ui.text("Variant:", { size: 9, color: "text-weaker" }),
+      ui.segmented({
+        value: ctx.state.filterVariant ?? "",
+        items: [{ id: "", label: "все" }, ...variantItems],
+        onChange: view.Handler((ev) => ctx.actions.setVariantFilter((ev.value ?? "") || null)),
+      }),
+      ui.text("Последних:", { size: 9, color: "text-weaker" }),
+      ui.segmented({
+        value: String(ctx.state.lastN ?? ""),
+        items: [
+          { id: "", label: "Все" },
+          { id: "5", label: "5" },
+          { id: "10", label: "10" },
+          { id: "20", label: "20" },
+        ],
+        onChange: view.Handler((ev) => ctx.actions.setLastN(ev.value ? Number(ev.value) : null)),
+      }),
+    ],
+  )
+
+  // ---- Статистика последних N ----
+  const lastNStatsNode = (() => {
+    const n = ctx.state.lastN ?? 5
+    const stats = lastNStats(steps, n)
+    const ttft = stats.ttftAvgMs !== null ? formatDuration(stats.ttftAvgMs) : "N/A"
+    const tps = stats.tpsAvg !== null ? `${stats.tpsAvg} ток/с` : "N/A"
+    const cacheHit = stats.tokens.input > 0 ? ((stats.tokens.cacheRead / stats.tokens.input) * 100).toFixed(0) : null
+    return ui.col({ gap: 2, px: 10, py: 4 }, [
+      ui.text(`Последние ${stats.count} запросов`, { size: 9, color: "text-weaker" }),
+      ui.row({ gap: 10, px: 0 }, [
+        metricCard("TTFT avg", ttft, "Среднее время до первого токена"),
+        metricCard("Токены Σ", formatNumber(stats.tokens.input + stats.tokens.output + stats.tokens.reasoning), "Вход+выход+reasoning"),
+        metricCard("t/s avg", tps, "Средняя скорость генерации"),
+        metricCard("Кэш хит", cacheHit !== null ? `${cacheHit}%` : "N/A", "Доля входных токенов из кэша"),
+      ]),
+    ])
+  })()
 
   const list =
     steps.length === 0
@@ -92,7 +164,7 @@ function requestsView(ctx: PerformanceTabContext, view: View): UiNode {
           h: 190,
           count: steps.length,
           estimatedRowHeight: ROW_H,
-          version: `${steps.length}:${steps[0]?.assistantMessageID ?? ""}:${ctx.state.selectedRequestKey ?? ""}`,
+          version: `${steps.length}:${ctx.state.filterModel ?? "-"}:${ctx.state.filterVariant ?? "-"}:${ctx.state.lastN ?? "-"}:${ctx.state.selectedRequestKey ?? ""}`,
           rowKey: (i: number) => `step:${steps[i]?.assistantMessageID ?? i}`,
           renderRow: (i: number) => {
             const s = steps[i]
@@ -101,6 +173,9 @@ function requestsView(ctx: PerformanceTabContext, view: View): UiNode {
             const ttft = s.firstTokenAt ? s.firstTokenAt - s.startedAt : null
             const dur = s.endedAt ? s.endedAt - s.startedAt : null
             const isSel = ctx.state.selectedRequestKey === `step:${s.assistantMessageID}`
+            // Маркер переключения модели: точка, если модель отличается от предыдущего шага в отфильтрованном списке.
+            const isSwitch = i > 0 && modelKey(steps[i]) !== modelKey(steps[i - 1])
+            const modelLabel = s.model ? `${s.model.id.split("/").pop() ?? s.model.id}${s.model.variant ? "#" + s.model.variant : ""}` : "—"
             return ui.row(
               {
                 h: ROW_H,
@@ -113,8 +188,9 @@ function requestsView(ctx: PerformanceTabContext, view: View): UiNode {
                 onPress: view.Handler(() => ctx.actions.selectRequest(`step:${s.assistantMessageID}`)),
               },
               [
+                isSwitch ? ui.text("●", { size: 8, color: "status-warning", help: "Переключение модели" }) : ui.box({ w: 8 }),
                 ui.text(formatTime(s.startedAt), { size: 9, color: "text-weaker" }),
-                ui.text(s.model ? s.model.id.split("/").pop() ?? s.model.id : "—", { size: 10, color: "text-base" }),
+                ui.text(modelLabel, { size: 10, color: "text-base" }),
                 ui.spacer(),
                 ui.text(ttft !== null ? `TTFT ${formatDuration(ttft)}` : "TTFT N/A", { size: 9, color: "text-weak" }),
                 ui.text(dur !== null ? formatDuration(dur) : "…", { size: 9, color: "text-weak" }),
@@ -130,10 +206,12 @@ function requestsView(ctx: PerformanceTabContext, view: View): UiNode {
         const s = selected
         const tps = stepTps(s)
         const ttft = s.firstTokenAt ? s.firstTokenAt - s.startedAt : null
+        const uncached = s.tokens ? Math.max(0, s.tokens.input - s.tokens.cacheRead) : 0
+        const cacheHit = s.tokens && s.tokens.input > 0 ? ((s.tokens.cacheRead / s.tokens.input) * 100).toFixed(0) : null
         const rows: UiNode[] = [
           ui.text(`Запрос ${s.assistantMessageID.slice(0, 16)}…`, { size: 11, weight: "medium", px: 10, py: 4 }),
           ui.text(
-            `Модель: ${s.model ? `${s.model.providerID}/${s.model.id}${s.model.variant ? "#" + s.model.variant : ""}` : "—"} · Агент: ${s.agent ?? "—"} · ${formatTime(s.startedAt)}`,
+            `Модель: ${modelDisplayName(s)} · Агент: ${s.agent ?? "—"} · ${formatTime(s.startedAt)}`,
             { size: 10, color: "text-weak", px: 10 },
           ),
           ui.text(
@@ -144,19 +222,28 @@ function requestsView(ctx: PerformanceTabContext, view: View): UiNode {
         if (s.tokens) {
           rows.push(
             ui.text(
-              `Токены (факт из события): вход ${formatTokens(s.tokens.input)} · выход ${formatTokens(s.tokens.output)} · reasoning ${formatTokens(s.tokens.reasoning)} · cache read ${formatTokens(s.tokens.cacheRead)} · cache write ${formatTokens(s.tokens.cacheWrite)}`,
+              `Токены (факт из события): вход ${formatTokens(s.tokens.input)} · некэшированный вход ${formatTokens(uncached)} · выход ${formatTokens(s.tokens.output)} · reasoning ${formatTokens(s.tokens.reasoning)} · cache read ${formatTokens(s.tokens.cacheRead)} · cache write ${formatTokens(s.tokens.cacheWrite)}`,
               { size: 10, color: "text-base", px: 10, wrap: true },
+            ),
+          )
+          rows.push(
+            ui.text(
+              `Доля попаданий в кэш: ${cacheHit !== null ? cacheHit + "%" : "N/A"} · Скорость генерации (расчёт: (выход+reasoning)/(конец−первый токен)): ${tps !== null ? Math.round(tps) + " ток/с" : "N/A"}`,
+              { size: 10, color: "text-weak", px: 10, wrap: true },
             ),
           )
         } else {
           rows.push(ui.text("Токены: N/A (шаг ещё не завершён или событие без токенов)", { size: 10, color: "text-weak", px: 10 }))
         }
-        rows.push(
-          ui.text(
-            `Скорость генерации (расчёт: (выход+reasoning)/(конец−первый токен)): ${tps !== null ? Math.round(tps) + " ток/с" : "N/A"}`,
-            { size: 10, color: "text-weak", px: 10, wrap: true },
-          ),
-        )
+        // Интервал reasoning (если зафиксирован событиями reasoning.started/ended).
+        if (typeof s.reasoningStartedAt === "number" && typeof s.reasoningEndedAt === "number") {
+          rows.push(
+            ui.text(
+              `Интервал reasoning: ${formatDuration(s.reasoningEndedAt - s.reasoningStartedAt)} (с ${formatTime(s.reasoningStartedAt)} по ${formatTime(s.reasoningEndedAt)})`,
+              { size: 10, color: "text-weak", px: 10, wrap: true },
+            ),
+          )
+        }
         if (s.costUSD !== undefined) rows.push(ui.text(`Стоимость: ${formatCost(s.costUSD)}`, { size: 10, color: "text-weak", px: 10 }))
         rows.push(ui.text(`Завершение: ${s.finish ?? (s.endedAt ? "—" : "выполняется")}`, { size: 10, color: "text-weak", px: 10 }))
         if (s.error) rows.push(ui.text(`Ошибка: ${s.error.type}: ${s.error.message}`, { size: 10, color: "status-danger", px: 10, wrap: true }))
@@ -166,6 +253,9 @@ function requestsView(ctx: PerformanceTabContext, view: View): UiNode {
 
   return ui.col({ w: "full", grow: 1, minH: 0, gap: 0 }, [
     ui.text("Исходные метрики каждого запроса (без агрегации)", { size: 10, color: "text-weaker", px: 10, pt: 6 }),
+    filterBar,
+    lastNStatsNode,
+    ui.divider(),
     list,
     ui.divider(),
     detail,

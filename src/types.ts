@@ -169,6 +169,8 @@ export interface Settings {
   diffContext: number;
   /** Max stored sessions in the index. */
   maxSessions: number;
+  /** Сохранённая высота первой панели splitPane в Performance → Запросы (точки). */
+  perfSplitPaneSize?: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {

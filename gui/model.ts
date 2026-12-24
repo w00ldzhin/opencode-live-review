@@ -259,3 +259,109 @@ export function toolDisplayName(t: ToolEntry): string {
   if (input.command !== undefined) return "shell"
   return "инструмент"
 }
+
+/** Ключ группировки по модели+variant для фильтрации и отметок на графиках. */
+export function modelKey(s: StepEntry): string {
+  const m = s.model
+  if (!m) return "неизвестно"
+  return `${m.providerID}/${m.id}${m.variant ? "#" + m.variant : ""}`
+}
+
+/** Отображаемое имя модели (provider/id с variant). */
+export function modelDisplayName(s: StepEntry): string {
+  const m = s.model
+  if (!m) return "—"
+  return `${m.providerID}/${m.id}${m.variant ? " #" + m.variant : ""}`
+}
+
+/** Уникальные сочетания модели+variant среди шагов (в порядке первого появления). */
+export function distinctModels(steps: readonly StepEntry[]): { key: string; label: string }[] {
+  const seen = new Set<string>()
+  const out: { key: string; label: string }[] = []
+  for (const s of steps) {
+    const k = modelKey(s)
+    if (!seen.has(k)) {
+      seen.add(k)
+      out.push({ key: k, label: modelDisplayName(s) })
+    }
+  }
+  return out
+}
+
+/** Фильтрует шаги по модели и variant. Пустые значения = без фильтра. */
+export function filterStepsByModel(
+  steps: readonly StepEntry[],
+  modelId?: string | null,
+  variant?: string | null,
+): StepEntry[] {
+  return steps.filter((s) => {
+    const m = s.model
+    if (!m) return !modelId && !variant
+    if (modelId && m.id !== modelId) return false
+    if (variant && m.variant !== variant) return false
+    return true
+  })
+}
+
+/** Точки переключения модели: индексы шагов, где модель отличается от предыдущего. */
+export function modelSwitchPoints(steps: readonly StepEntry[]): number[] {
+  const switches: number[] = []
+  let prevKey: string | null = null
+  for (let i = 0; i < steps.length; i++) {
+    const k = modelKey(steps[i])
+    if (prevKey !== null && k !== prevKey) switches.push(i)
+    prevKey = k
+  }
+  return switches
+}
+
+/** Статистика по последним N шагам (TTFT, токены, скорость). */
+export interface LastNStats {
+  n: number
+  count: number
+  ttftAvgMs: number | null
+  tokens: TokensInfo
+  tpsAvg: number | null
+}
+
+function meanNullable(xs: number[]): number | null {
+  if (xs.length === 0) return null
+  let s = 0
+  for (const x of xs) s += x
+  return s / xs.length
+}
+
+export function lastNStats(steps: readonly StepEntry[], n: number): LastNStats {
+  const tail = steps.slice(-n)
+  const ttfts: number[] = []
+  const tpsList: number[] = []
+  const tokens: TokensInfo = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
+  for (const s of tail) {
+    if (s.tokens) {
+      tokens.input += s.tokens.input
+      tokens.output += s.tokens.output
+      tokens.reasoning += s.tokens.reasoning
+      tokens.cacheRead += s.tokens.cacheRead
+      tokens.cacheWrite += s.tokens.cacheWrite
+    }
+    if (typeof s.firstTokenAt === "number" && typeof s.startedAt === "number") {
+      const ttft = s.firstTokenAt - s.startedAt
+      if (ttft >= 0) ttfts.push(ttft)
+    }
+    if (s.tokens && typeof s.firstTokenAt === "number" && typeof s.endedAt === "number" && s.endedAt > s.firstTokenAt) {
+      const generated = s.tokens.output + s.tokens.reasoning
+      if (generated > 0) {
+        const seconds = (s.endedAt - s.firstTokenAt) / 1000
+        const tps = generated / seconds
+        if (Number.isFinite(tps) && tps > 0) tpsList.push(tps)
+      }
+    }
+  }
+  return {
+    n,
+    count: tail.length,
+    ttftAvgMs: meanNullable(ttfts) === null ? null : Math.round(meanNullable(ttfts)!),
+    tokens,
+    tpsAvg: meanNullable(tpsList) === null ? null : Math.round(meanNullable(tpsList)!),
+  }
+}

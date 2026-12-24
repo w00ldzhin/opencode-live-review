@@ -73,6 +73,8 @@ interface AppState {
   timelinePathFilter: string
   historyEnabled: boolean
   subagentAttempt: number
+  /** Сохранённая высота первой панели splitPane в Performance → Запросы. */
+  perfSplitPaneSize: number | null
   /** All known sessions for the comparison view. */
   sessions: SessionCompareEntry[]
   /** Session ids selected for comparison (max 3). */
@@ -116,6 +118,7 @@ export default plugin.defineWindow((ctx) => {
     timelinePathFilter: "",
     historyEnabled: true,
     subagentAttempt: 0,
+    perfSplitPaneSize: null,
     sessions: [],
     compareIds: [],
     sessionsAttempt: 0,
@@ -484,6 +487,9 @@ export default plugin.defineWindow((ctx) => {
       if (settings && typeof settings.historyEnabled === "boolean") {
         app.historyEnabled = settings.historyEnabled
       }
+      if (settings && typeof settings.perfSplitPaneSize === "number") {
+        app.perfSplitPaneSize = settings.perfSplitPaneSize
+      }
     } catch {
       // Passive: keep the default.
     }
@@ -747,6 +753,7 @@ export default plugin.defineWindow((ctx) => {
               sessionId: app.sessionId,
               sessions: app.sessions,
               compareIds: app.compareIds,
+              perfSplitPaneSize: app.perfSplitPaneSize,
               state: app.perfUi,
               actions: {
                 setView(v: PerformanceView) {
@@ -764,6 +771,23 @@ export default plugin.defineWindow((ctx) => {
                 },
                 toggleCompare(sessionId) {
                   toggleCompare(sessionId)
+                },
+                setModelFilter(modelId) {
+                  app.perfUi.filterModel = modelId
+                  changed.Fire()
+                },
+                setVariantFilter(variant) {
+                  app.perfUi.filterVariant = variant
+                  changed.Fire()
+                },
+                setLastN(n) {
+                  app.perfUi.lastN = n
+                  changed.Fire()
+                },
+                setSplitPaneSize(size) {
+                  app.perfSplitPaneSize = size
+                  void rpcCall("settings", { patch: { perfSplitPaneSize: size } })
+                  changed.Fire()
                 },
               },
             },
