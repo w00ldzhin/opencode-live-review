@@ -451,8 +451,9 @@ export default plugin.defineWindow((ctx) => {
     // Только файловые изменения идут приростно (loadChanges). Все остальные
     // события (шаги, инструменты, модель, использование, компакции) требуют
     // полного снимка, иначе после смены модели или очистки новые данные не
-    // появляются в GUI.
-    if (data?.kind === "filesystem.changed" && typeof data.seq === "number" && data.seq > app.seq) {
+    // появляются в GUI. kind вычисляется сервером как часть типа после точки,
+    // т.е. для filesystem.changed — "changed".
+    if (data?.kind === "changed" && typeof data.seq === "number" && data.seq > app.seq) {
       loadChanges(sid, app.seq)
     } else {
       loadSnapshot(sid)

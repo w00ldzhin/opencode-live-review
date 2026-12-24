@@ -54,7 +54,9 @@ const EVENT_TYPES = [
   "session.tool.called",
   "session.tool.success",
   "session.tool.failed",
-  "session.usage.updated",
+  "session.usage.recorded",
+  "session.reasoning.started",
+  "session.reasoning.ended",
   "session.retry.scheduled",
   "session.compaction.started",
   "session.compaction.ended",
@@ -380,7 +382,7 @@ function attachWatcher(rt: RuntimeState): WatchManager {
 }
 
 // GUI notifications (throttling: at most one batch per 300 ms per session).
-function notifyUpdated(rt: RuntimeState, sessionId: string, type: string): void {
+export function notifyUpdated(rt: RuntimeState, sessionId: string, type: string): void {
   const state = rt.collector.getSession(sessionId)
   const seq = state?.seq ?? 0
   const parts = type.split(".")

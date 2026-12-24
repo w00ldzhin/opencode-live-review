@@ -6,8 +6,8 @@ import {
   unionMs,
   timeDistribution,
   percentile,
-  computeStepCacheDeltas,
 } from "../src/lib/metrics.ts";
+import { computeStepCacheDeltas } from "../gui/model.ts";
 
 const tool = (over: Partial<Record<string, unknown>> = {}) => ({
   id: "t1",

@@ -277,40 +277,6 @@ export function aggregateSteps(steps: readonly StepMetricInput[]): StepAgg {
   return agg;
 }
 
-/** Вычисляет дельты кumulative cacheRead между соседними шагами.
- *
- * Значение cacheRead в событиях NIM — кumulative (растёт монотонно по шагам
- * сессии), а не за отдельный шаг. Функция возвращает для каждого шага:
- *  - deltaCacheRead: прирост кэша относительно предыдущего шага
- *  - uncachedInput: max(0, input - deltaCacheRead)
- *  - cacheHitRatio: deltaCacheRead / input (0..1, null если input = 0)
- *
- * Шаги сортируются по startedAt перед вычислением дельт.
- */
-export interface StepCacheDelta {
-  deltaCacheRead: number
-  uncachedInput: number
-  cacheHitRatio: number | null
-}
-
-export function computeStepCacheDeltas(
-  steps: readonly StepMetricInput[],
-): Map<string, StepCacheDelta> {
-  const out = new Map<string, StepCacheDelta>()
-  const ordered = [...steps].sort((a, b) => a.startedAt - b.startedAt)
-  let prevCacheRead: number | null = null
-  for (const s of ordered) {
-    const cacheRead = s.tokens?.cacheRead ?? 0
-    const input = s.tokens?.input ?? 0
-    const deltaCacheRead = prevCacheRead !== null ? Math.max(0, cacheRead - prevCacheRead) : 0
-    prevCacheRead = cacheRead
-    const uncachedInput = Math.max(0, input - deltaCacheRead)
-    const cacheHitRatio = input > 0 ? Math.min(1, Math.max(0, deltaCacheRead / input)) : null
-    out.set(s.assistantMessageID, { deltaCacheRead, uncachedInput, cacheHitRatio })
-  }
-  return out
-}
-
 export interface TimeDistributionInput {
   steps: { startedAt: number; firstTokenAt?: number; endedAt?: number }[];
   tools: { startedAt: number; finishedAt?: number; status?: string }[];

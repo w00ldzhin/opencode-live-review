@@ -10,8 +10,7 @@
 
 import ui from "@opencode/ui"
 import type { StepEntry, ToolEntry, RetryEntry, CompactionEntry, MetricsData, UsageEntry } from "../model.ts"
-import { toolStatusMeta, toolDisplayName, modelKey, modelDisplayName, distinctModels, filterStepsByModel, modelSwitchPoints, lastNStats, type LastNStats } from "../model.ts"
-import { computeStepCacheDeltas } from "../../src/lib/metrics.ts"
+import { toolStatusMeta, toolDisplayName, modelKey, modelDisplayName, distinctModels, filterStepsByModel, modelSwitchPoints, lastNStats, computeStepCacheDeltas, type LastNStats } from "../model.ts"
 import { formatTime, formatDuration, formatNumber, formatTokens, formatCost } from "../format.ts"
 
 export type PerformanceView = "requests" | "tools" | "time" | "graphs" | "compare" | "diagnostics"
