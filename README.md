@@ -15,13 +15,16 @@ Passive observer of AI agent work inside **OpenCode V2 Desktop** (Rune). The plu
   - Follow Agent (auto-switch to the file being edited) with pause, prev/next navigation, path filter;
   - session-total diff (accumulated per file) in addition to per-change diffs;
   - no Git repository required;
-  - changes made through terminal commands (PowerShell, Python, code generators) are captured by a dedicated file-system watcher and attributed to the agent (`terminal`) or marked as external when the origin is unknown;
+  - changes made through terminal commands (PowerShell, Python, code generators) are captured by a dedicated file-system watcher;
+  - change origin is clearly separated: **confirmed** (the agent's edit/write tool declared the file) vs **heuristic** (a terminal command changed it, correlated only by the execution time window - explicitly labeled, never presented as confirmed) vs **external** (not attributed to the agent);
   - create / modify / delete / rename support (rename detected by a content-match heuristic, clearly labeled).
 - **Timeline** - chronology of factual agent actions: file reads/searches, edits, terminal commands, builds, test runs, MCP calls, sub-agent delegation, errors and retries. Filters by type, status and file. Tool logs are collapsible. Agent claims of success are never presented as confirmed results - only real tool events and execution data.
 - **Performance** - passive monitoring:
   - per-request raw metrics (TTFT, durations, input/output/reasoning/cached tokens, cost) kept without aggregation - for analyzing slow OpenCode/NIM setups;
   - tool call counts, durations, success/error rates, slowest tools;
   - time distribution (generation / waiting / tools / retries / idle) computed with interval unions over overlapping operations;
+  - graphs: generation speed (tokens/s) and tokens per step (native `ui.chart`);
+  - session comparison: compare up to 3 sessions (including those restored after a restart) by TTFT, speed, tokens, tools, changes and cost;
   - measured values are clearly separated from computed estimates and unavailable data (N/A with methodology).
 
 ## Passive and safe
