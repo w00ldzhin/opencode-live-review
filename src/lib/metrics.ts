@@ -16,6 +16,8 @@ export interface StepMetricInput {
   startedAt: number;
   firstTokenAt?: number;
   endedAt?: number;
+  reasoningStartedAt?: number;
+  reasoningEndedAt?: number;
   tokens?: {
     input: number;
     output: number;
@@ -52,6 +54,14 @@ export interface StepAgg {
   tokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number };
   /** Generation speed: output tokens / (endedAt - firstTokenAt). */
   tps: { current: number | null; avg: number | null };
+  /** Некэшированные входные токены (расчёт: input − cacheRead). */
+  uncachedInputTokens: number;
+  /** Доля попаданий в кэш от входных токенов (расчёт: cacheRead / input). */
+  cacheHitRatio: number | null;
+  /** Реasoning длительность по шагам, где зафиксирован интервал reasoning. */
+  reasoningDurationMs: { avg: number | null; p50: number | null; p95: number | null };
+  /** Самые длительные шаги (top-5 по длительности). */
+  slowestSteps: { id: string; startedAt: number; ttftMs: number | null; durationMs: number | null }[];
 }
 
 export interface Interval {
@@ -156,12 +166,20 @@ export function aggregateSteps(steps: readonly StepMetricInput[]): StepAgg {
     ttftMs: { avg: null, p50: null, p95: null },
     durationMs: { avg: null },
     tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    uncachedInputTokens: 0,
+    cacheHitRatio: null,
     tps: { current: null, avg: null },
+    reasoningDurationMs: { avg: null, p50: null, p95: null },
+    slowestSteps: [],
   };
   const ttfts: number[] = [];
   const durs: number[] = [];
   const tpsList: number[] = [];
+  const reasoningDurations: number[] = [];
+  const slowCandidates: { id: string; startedAt: number; ttftMs: number | null; durationMs: number | null }[] = [];
   let currentTps: number | null = null;
+  let totalInput = 0;
+  let totalCacheRead = 0;
   for (const s of steps) {
     if (s.tokens) {
       agg.tokens.input += s.tokens.input ?? 0;
@@ -169,14 +187,31 @@ export function aggregateSteps(steps: readonly StepMetricInput[]): StepAgg {
       agg.tokens.reasoning += s.tokens.reasoning ?? 0;
       agg.tokens.cacheRead += s.tokens.cacheRead ?? 0;
       agg.tokens.cacheWrite += s.tokens.cacheWrite ?? 0;
+      totalInput += s.tokens.input ?? 0;
+      totalCacheRead += s.tokens.cacheRead ?? 0;
     }
+    // Uncached input tokens: part of the input not served from cache.
+    const uncached = Math.max(0, (s.tokens?.input ?? 0) - (s.tokens?.cacheRead ?? 0));
+    agg.uncachedInputTokens += uncached;
     if (typeof s.firstTokenAt === "number" && typeof s.startedAt === "number") {
       const ttft = s.firstTokenAt - s.startedAt;
       if (ttft >= 0) ttfts.push(ttft);
     }
     if (typeof s.endedAt === "number" && typeof s.startedAt === "number") {
       const dur = s.endedAt - s.startedAt;
-      if (dur >= 0) durs.push(dur);
+      if (dur >= 0) {
+        durs.push(dur);
+        slowCandidates.push({
+          id: s.assistantMessageID,
+          startedAt: s.startedAt,
+          ttftMs: typeof s.firstTokenAt === "number" && typeof s.startedAt === "number" ? s.firstTokenAt - s.startedAt : null,
+          durationMs: dur,
+        });
+      }
+    }
+    // Reasoning duration for steps with a recorded reasoning interval.
+    if (typeof s.reasoningStartedAt === "number" && typeof s.reasoningEndedAt === "number" && s.reasoningEndedAt >= s.reasoningStartedAt) {
+      reasoningDurations.push(s.reasoningEndedAt - s.reasoningStartedAt);
     }
     if (
       typeof s.firstTokenAt === "number" &&
@@ -212,6 +247,24 @@ export function aggregateSteps(steps: readonly StepMetricInput[]): StepAgg {
     current: currentTps === null ? null : Math.round(currentTps),
     avg: tpsAvg === null ? null : Math.round(tpsAvg),
   };
+  // Cache hit ratio: share of input tokens served from cache.
+  agg.cacheHitRatio = totalInput > 0 ? Math.round((totalCacheRead / totalInput) * 100) / 100 : null;
+  // Reasoning duration distribution.
+  if (reasoningDurations.length > 0) {
+    const rdAvg = mean(reasoningDurations);
+    agg.reasoningDurationMs = {
+      avg: rdAvg === null ? null : Math.round(rdAvg),
+      p50: percentile(reasoningDurations, 50),
+      p95: percentile(reasoningDurations, 95),
+    };
+  }
+  // Slowest steps top-5 by duration.
+  slowCandidates.sort((a, b) => {
+    const da = a.durationMs ?? -1;
+    const db = b.durationMs ?? -1;
+    return db - da;
+  });
+  agg.slowestSteps = slowCandidates.slice(0, 5);
   return agg;
 }
 

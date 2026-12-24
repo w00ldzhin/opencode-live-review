@@ -175,3 +175,76 @@ test("timeDistribution: empty session", () => {
   assert.equal(dist.totalMs, 0);
   assert.equal(dist.generationMs, 0);
 });
+
+test("aggregateSteps: uncached input tokens and cache hit ratio", () => {
+  const steps = [
+    step({ startedAt: 0, firstTokenAt: 100, endedAt: 1000, tokens: { input: 1000, output: 100, reasoning: 0, cacheRead: 300, cacheWrite: 0 } }),
+    step({ assistantMessageID: "m2", startedAt: 2000, firstTokenAt: 2100, endedAt: 3000, tokens: { input: 500, output: 50, reasoning: 0, cacheRead: 0, cacheWrite: 0 } }),
+  ];
+  const a = aggregateSteps(steps);
+  // uncached = (1000-300) + (500-0) = 700 + 500 = 1200
+  assert.equal(a.uncachedInputTokens, 1200);
+  // cache hit ratio = 300 / 1500 = 0.2
+  assert.equal(a.cacheHitRatio, 0.2);
+});
+
+test("aggregateSteps: cache hit ratio null when no input", () => {
+  const steps = [step({ startedAt: 0, firstTokenAt: 100, endedAt: 1000, tokens: { input: 0, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0 } })];
+  const a = aggregateSteps(steps);
+  assert.equal(a.cacheHitRatio, null);
+});
+
+test("aggregateSteps: reasoning duration distribution", () => {
+  const steps = [
+    step({ startedAt: 0, firstTokenAt: 500, endedAt: 2000, reasoningStartedAt: 100, reasoningEndedAt: 450 }),
+    step({ assistantMessageID: "m2", startedAt: 3000, firstTokenAt: 3100, endedAt: 5000, reasoningStartedAt: 3050, reasoningEndedAt: 3090 }),
+    // step without reasoning interval - ignored
+    step({ assistantMessageID: "m3", startedAt: 6000, firstTokenAt: 6100, endedAt: 7000 }),
+  ];
+  const a = aggregateSteps(steps);
+  // durations: 350, 40 → avg 195, p50 350? sorted [40, 350], p50 = ceil(2*0.5)=1 → index 0 = 40, p95 = ceil(2*0.95)=2 → index 1 = 350
+  assert.equal(a.reasoningDurationMs.avg, 195);
+  assert.equal(a.reasoningDurationMs.p50, 40);
+  assert.equal(a.reasoningDurationMs.p95, 350);
+});
+
+test("aggregateSteps: slowest steps top-5", () => {
+  const steps = [
+    step({ assistantMessageID: "m1", startedAt: 0, firstTokenAt: 100, endedAt: 500 }),
+    step({ assistantMessageID: "m2", startedAt: 1000, firstTokenAt: 1100, endedAt: 2000 }),
+    step({ assistantMessageID: "m3", startedAt: 3000, firstTokenAt: 3100, endedAt: 3500 }),
+    step({ assistantMessageID: "m4", startedAt: 4000, firstTokenAt: 4100, endedAt: 4200 }),
+    step({ assistantMessageID: "m5", startedAt: 5000, firstTokenAt: 5100, endedAt: 5500 }),
+    step({ assistantMessageID: "m6", startedAt: 6000, firstTokenAt: 6100, endedAt: 6101 }),
+  ];
+  const a = aggregateSteps(steps);
+  assert.equal(a.slowestSteps.length, 5);
+  assert.equal(a.slowestSteps[0]!.id, "m2"); // 1000ms
+  assert.equal(a.slowestSteps[0]!.durationMs, 1000);
+  assert.equal(a.slowestSteps[1]!.id, "m1"); // 500ms
+  assert.equal(a.slowestSteps[1]!.durationMs, 500);
+  assert.equal(a.slowestSteps[4]!.id, "m5"); // 500ms too, but stable sort keeps order; m5 started 5000 > m1 0
+  // m6 (1ms) is out of top-5
+  assert.ok(!a.slowestSteps.some((s) => s.id === "m6"));
+});
+
+test("aggregateSteps: reasoning events recorded on step", async () => {
+  const { services } = makeServices();
+  const c = createCollector(services);
+  await c.applyEvent(ev("session.created", { sessionID: "s1", location: { directory: "C:/proj" } }, now()));
+  await c.applyEvent(ev("session.step.started", { sessionID: "s1", assistantMessageID: "m1", agent: "a", model: { providerID: "nvidia", id: "m" }, started: 1000 }, now()));
+  await c.applyEvent(ev("session.reasoning.started", { sessionID: "s1", assistantMessageID: "m1" }, now()));
+  advance(300);
+  await c.applyEvent(ev("session.reasoning.ended", { sessionID: "s1", assistantMessageID: "m1" }, now()));
+  advance(200);
+  await c.applyEvent(ev("session.step.first-token", { sessionID: "s1", assistantMessageID: "m1" }, now()));
+  advance(500);
+  await c.applyEvent(ev("session.step.ended", { sessionID: "s1", assistantMessageID: "m1", finish: "stop", tokens: { input: 100, output: 50, reasoning: 30, cache: { read: 0, write: 0 } }, cost: 0.001 }, now()));
+  const s = c.getSession("s1");
+  const step = s?.steps.get("m1");
+  assert.ok(step);
+  assert.equal(step.reasoningStartedAt, 1000 + 300);
+  assert.equal(step.reasoningEndedAt, 1000 + 300 + 200);
+  assert.equal(step.firstTokenAt, 1000 + 300 + 200 + 200);
+  assert.equal(step.endedAt, 1000 + 300 + 200 + 200 + 500);
+});

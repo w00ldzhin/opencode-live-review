@@ -233,8 +233,14 @@ class CollectorImpl implements Collector {
         case "session.step.failed":
           this.onStepEnded(data, at, true);
           break;
-        case "session.usage.updated":
+        case "session.usage.recorded":
           this.onUsageUpdated(data, at);
+          break;
+        case "session.reasoning.started":
+          this.onReasoningStarted(data, at);
+          break;
+        case "session.reasoning.ended":
+          this.onReasoningEnded(data, at);
           break;
         case "session.retry.scheduled":
           this.onRetry(data, at);
@@ -655,6 +661,24 @@ class CollectorImpl implements Collector {
     if (Array.isArray(files)) {
       step.files = files.filter((f): f is string => typeof f === "string");
     }
+  }
+
+  private onReasoningStarted(data: Record<string, unknown>, at: number): void {
+    const sid = asString(data.sessionID);
+    const mid = asString(data.assistantMessageID);
+    if (!sid || !mid) return;
+    const s = this.getOrCreateSession(data, at);
+    const step = s.steps.get(mid);
+    if (step && step.reasoningStartedAt === undefined) step.reasoningStartedAt = at;
+  }
+
+  private onReasoningEnded(data: Record<string, unknown>, at: number): void {
+    const sid = asString(data.sessionID);
+    const mid = asString(data.assistantMessageID);
+    if (!sid || !mid) return;
+    const s = this.sessions.get(sid);
+    const step = s?.steps.get(mid);
+    if (step) step.reasoningEndedAt = at;
   }
 
   private onUsageUpdated(data: Record<string, unknown>, at: number): void {

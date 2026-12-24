@@ -58,6 +58,7 @@ export interface StepEntry {
   agent?: string
   model?: { providerID: string; id: string; variant?: string }
   startedAt: number
+  /** Время события first-token (реальный первый токен модели, включая reasoning). */
   firstTokenAt?: number
   endedAt?: number
   finish?: string
@@ -65,6 +66,9 @@ export interface StepEntry {
   costUSD?: number
   files?: string[]
   error?: { type: string; message: string }
+  /** Интервал reasoning (思考): начало и конец события reasoning.started/ended. */
+  reasoningStartedAt?: number
+  reasoningEndedAt?: number
 }
 
 export interface RetryEntry {
@@ -106,7 +110,15 @@ export interface MetricsData {
     ttftMs: { avg: number | null; p50: number | null; p95: number | null }
     durationMs: { avg: number | null }
     tokens: TokensInfo
+    /** Некэшированные входные токены (расчёт: input − cacheRead). */
+    uncachedInputTokens: number
+    /** Доля попаданий в кэш от входных токенов (расчёт: cacheRead / input). */
+    cacheHitRatio: number | null
     tps: { current: number | null; avg: number | null }
+    /** Реasoning длительность по шагам с зафиксированным интервалом reasoning. */
+    reasoningDurationMs: { avg: number | null; p50: number | null; p95: number | null }
+    /** Самые длительные шаги (top-5 по длительности). */
+    slowestSteps: { id: string; startedAt: number; ttftMs: number | null; durationMs: number | null }[]
   }
   time: {
     generationMs: number

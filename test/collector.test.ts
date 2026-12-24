@@ -306,11 +306,11 @@ test("step events: TTFT, tokens, cost", async () => {
   assert.equal(step.finish, "stop");
 });
 
-test("usage.updated updates cumulative stats", async () => {
+test("usage.recorded updates cumulative stats", async () => {
   const { services } = makeServices();
   const c = createCollector(services);
   await c.applyEvent(
-    ev("session.usage.updated", {
+    ev("session.usage.recorded", {
       sessionID: "s1",
       cost: 0.25,
       tokens: { input: 1000, output: 500, reasoning: 100, cache: { read: 50, write: 10 } },
@@ -556,7 +556,7 @@ test("exportSession/importSession: roundtrip keeps the data", async () => {
   set("C:/proj/a.ts", "v2\n");
   advance(100);
   await c.applyEvent(ev("session.tool.success", { sessionID: "s1", assistantMessageID: "m1", id: "c1", content: [{ type: "text", text: "ok" }], executed: true }, now()));
-  await c.applyEvent(ev("session.usage.updated", { sessionID: "s1", cost: 0.1, tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } } }, now()));
+  await c.applyEvent(ev("session.usage.recorded", { sessionID: "s1", cost: 0.1, tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } } }, now()));
 
   const exported = c.exportSession("s1");
   assert.ok(exported, "экспорт пуст");

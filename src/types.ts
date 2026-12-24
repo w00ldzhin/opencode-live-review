@@ -63,6 +63,7 @@ export interface StepRecord {
   agent?: string;
   model?: ModelRef;
   startedAt: number;
+  /** Время события first-token (реальный первый токен модели, включая reasoning). */
   firstTokenAt?: number;
   endedAt?: number;
   finish?: string;
@@ -70,6 +71,9 @@ export interface StepRecord {
   costUSD?: number;
   files?: string[];
   error?: StructuredErrorInfo;
+  /** Интервал reasoning (思考): начало и конец события reasoning.started/ended. */
+  reasoningStartedAt?: number;
+  reasoningEndedAt?: number;
 }
 
 export interface RetryRecord {
