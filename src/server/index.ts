@@ -120,7 +120,7 @@ type AnyCtx = {
   session: unknown
 }
 
-const CODE_VERSION = "9"
+const CODE_VERSION = "10"
 
 interface StorageCtx {
   get: (key: string) => Promise<unknown>
