@@ -120,7 +120,7 @@ type AnyCtx = {
   session: unknown
 }
 
-const CODE_VERSION = "10"
+const CODE_VERSION = "11"
 
 interface StorageCtx {
   get: (key: string) => Promise<unknown>
@@ -261,7 +261,9 @@ async function backfillExistingSessions(
       list?: (input?: { directory?: string; limit?: number }) => Promise<unknown>
     }
     if (typeof sessionDomain.list !== "function") return
-    const page = (await sessionDomain.list({ directory: ctx.location.directory, limit: 50 })) as
+    // Загружаем сессии без указания директории, чтобы получить сессии из всех
+    // проектов, а не только из директории загрузки плагина.
+    const page = (await sessionDomain.list({ limit: 100 })) as
       | Array<Record<string, unknown>>
       | { data?: Array<Record<string, unknown>>; sessions?: Array<Record<string, unknown>> }
       | undefined
@@ -273,13 +275,14 @@ async function backfillExistingSessions(
       const time = item.time as Record<string, unknown> | undefined
       const created = typeof time?.created === "number" ? time.created : Date.now()
       const model = item.model as { providerID?: string; id?: string } | undefined
+      const itemLocation = item.location as { directory?: string } | undefined
       await rt.collector.applyEvent({
         type: "session.created",
         created,
         data: {
           sessionID: id,
           projectID: typeof item.projectID === "string" ? item.projectID : undefined,
-          location: { directory: ctx.location.directory },
+          location: { directory: typeof itemLocation?.directory === "string" ? itemLocation.directory : ctx.location.directory },
           parentID: typeof item.parentID === "string" ? item.parentID : undefined,
           title: typeof item.title === "string" ? item.title : undefined,
           agent: typeof item.agent === "string" ? item.agent : undefined,
